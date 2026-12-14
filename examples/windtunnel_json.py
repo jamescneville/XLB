@@ -39,6 +39,33 @@ import httpx, logging, getopt, json
 from json.decoder import JSONDecodeError
 from uuid import uuid4
 from threading import Thread
+import ctypes
+
+# NCU profiling window: set XLB_NCU_PROFILE_STEPS=start,end (e.g. "10,11") to
+# bracket sim.step() calls in that range with cudaProfilerStart/Stop, so `ncu
+# --profile-from-start off` skips mesh/grid setup and only profiles those steps.
+# (Restored from 5475bcd; the RC3 import dropped it.)
+_NCU_PROFILE_RANGE = None
+_ncu_range_env = os.environ.get("XLB_NCU_PROFILE_STEPS")
+if _ncu_range_env:
+    _start_str, _end_str = _ncu_range_env.split(",")
+    _NCU_PROFILE_RANGE = (int(_start_str), int(_end_str))
+    _cudart = ctypes.CDLL("libcudart.so")
+
+
+def _ncu_profiler_hook(step):
+    if _NCU_PROFILE_RANGE is None:
+        return
+    start, end = _NCU_PROFILE_RANGE
+    if step == start:
+        print(f"[ncu] cudaProfilerStart at step {step}")
+        _cudart.cudaProfilerStart()
+    elif step == end:
+        # Async dispatch means step `start`'s kernels may still be in flight;
+        # sync before stopping so none of step `end`'s kernels bleed in.
+        wp.synchronize()
+        print(f"[ncu] cudaProfilerStop at step {step}")
+        _cudart.cudaProfilerStop()
 
 # Use 8 CPU devices if running on ACP
 acp_env = os.environ.get('ACP_ENVIRONMENT', '')
@@ -806,7 +833,9 @@ def prep_inputs(input_file):
     total_lattice_updates_per_step = stats["total_lattice_updates_per_step"]
     reference_area = stats["reference_area"]
     reference_area_physical = stats["reference_area_physical"]
-             
+
+    print_voxel_class_census(sim, h5exporter, actual_num_levels, level_data)
+
     wp.synchronize()
 
     scm_progress(15)
@@ -2136,6 +2165,104 @@ def infer_axle_reference_points_from_voxels(solid_voxel_indices, flow_direction=
 
     return None, None
 
+def print_voxel_class_census(sim, h5exporter, actual_num_levels, level_data=None):
+    """Print a per-level voxel class census (SFV / CFV variants / solid).
+
+    Classes follow the finest-level kernel split used by the stepper:
+      SFV          bc_mask == 254 (interior fluid, no BC, no interface in any direction)
+      CFV_BC       BC voxel, not on an interface (needs_mres == 0)
+      CFV_MRES_NOBC interface voxel with no BC (bc_mask == 0)
+      CFV_MRES_BC  BC voxel on an interface (needs_mres == 1)
+      solid        bc_mask == 255
+    needs_mres exists only for the finest level, so coarser levels report
+    SFV / BC / no-BC / solid only. Informational only: never raises.
+    """
+    try:
+        fields = {"bc_mask": sim.bc_mask}
+        needs_mres = getattr(sim, "needs_mres", None)
+        if needs_mres is not None:
+            fields["needs_mres"] = needs_mres
+        # needs_mres is not registered with the exporter; add it only for this readback.
+        registered_here = needs_mres is not None and "needs_mres" not in h5exporter.field_name_cardinality_dict
+        if registered_here:
+            h5exporter.field_name_cardinality_dict["needs_mres"] = 1
+        try:
+            data = h5exporter.get_fields_data(fields)
+        finally:
+            if registered_here:
+                h5exporter.field_name_cardinality_dict.pop("needs_mres", None)
+                getattr(h5exporter, "field_warp_dict", {}).pop("needs_mres", None)
+        bc = np.asarray(data["bc_mask_0"]).reshape(-1)
+        nm = np.asarray(data["needs_mres_0"]).reshape(-1) if needs_mres is not None else None
+        level_id = np.asarray(h5exporter.level_id_field).reshape(-1)
+
+        print("=" * 72)
+        print("VOXEL CLASS CENSUS (exported voxels; halo not included)")
+        print("=" * 72)
+        for lvl in range(actual_num_levels):
+            m = level_id == lvl
+            b = bc[m]
+            total = int(b.size)
+            if total == 0:
+                continue
+            solid = int(np.sum(b == 255))
+            sfv = int(np.sum(b == 254))
+            fluid = total - solid
+            rows = [("solid", solid), ("SFV", sfv)]
+            non_sfv = (b != 255) & (b != 254)
+            if lvl == 0 and nm is not None:
+                n = nm[m]
+                has_bc = non_sfv & (b != 0)
+                rows += [
+                    ("CFV_BC (wall)", int(np.sum(has_bc & (n == 0)))),
+                    ("CFV_MRES_NOBC (interface)", int(np.sum(non_sfv & (b == 0)))),
+                    ("CFV_MRES_BC (wall+interface)", int(np.sum(has_bc & (n != 0)))),
+                ]
+            else:
+                rows += [
+                    ("CFV with BC", int(np.sum(non_sfv & (b != 0)))),
+                    ("CFV no BC (interface)", int(np.sum(non_sfv & (b == 0)))),
+                ]
+            updates = 2 ** (actual_num_levels - 1 - lvl)
+            print(f"Level {lvl}: {total:,} voxels, {fluid:,} fluid, {updates} updates per coarse step")
+            for name, count in rows:
+                print(f"  {name:<30}{count:>14,}  {100.0 * count / total:6.2f}% of level")
+            if fluid:
+                print(f"  {'CFV share of fluid':<30}{'':>14}  {100.0 * (fluid - sfv) / fluid:6.2f}%")
+            if lvl == 0 and nm is not None and level_data is not None:
+                try:
+                    # Per-class 4^3 block occupancy (Neon launches one 64-thread CUDA block per
+                    # memory block). Assumes blocks are aligned to the finest sparsity box origin.
+                    idx = np.argwhere(level_data[0][0])
+                    if idx.shape[0] == b.size:
+                        blk = idx // 4
+                        dims = blk.max(axis=0) + 1
+                        key = (blk[:, 0] * dims[1] + blk[:, 1]) * dims[2] + blk[:, 2]
+                        _, inv = np.unique(key, return_inverse=True)
+                        n_blk = int(inv.max()) + 1
+                        n = nm[m]
+                        has_bc = non_sfv & (b != 0)
+                        masks = [
+                            ("any CFV", non_sfv),
+                            ("CFV_BC", has_bc & (n == 0)),
+                            ("CFV_MRES_NOBC", non_sfv & (b == 0)),
+                            ("CFV_MRES_BC", has_bc & (n != 0)),
+                        ]
+                        print(f"  4^3 blocks at level 0 (est.): {n_blk:,} ({n_blk * 64:,} threads launched per kernel)")
+                        for name, mk in masks:
+                            nb = int(np.unique(inv[mk]).size)
+                            nv = int(mk.sum())
+                            util = 100.0 * nv / max(1, nb * 64)
+                            print(f"    blocks containing {name:<15}{nb:>10,} ({100.0 * nb / n_blk:5.2f}% of blocks), {nv / max(1, nb):5.1f} voxels/block, {util:5.2f}% thread use if launched on these only")
+                    else:
+                        print("  [census] block stats skipped: voxel order mismatch")
+                except Exception as exc:
+                    print(f"  [census] block stats skipped: {exc!r}")
+        print("=" * 72)
+    except Exception as exc:
+        print(f"[census] skipped: {exc!r}")
+
+
 def compute_voxel_statistics_and_reference_area( jsonfile, sim, h5exporter, level_data, actual_num_levels, sparsity_pattern, boundary_conditions, voxel_size,wheel_ids=None,
 ):
     """
@@ -3039,6 +3166,7 @@ def solve(
         for step in range(num_steps):
             solution_time =(time.time()-solve_start)/60
             step_start = time.time()
+            _ncu_profiler_hook(step)
             sim.step()
             compute_time += time.time() - step_start
             steps_since_last_print += 1
@@ -3336,6 +3464,7 @@ def solve(
         interval_start = time.time()
         MLUPS = 0.0
         for step in range(num_steps):
+            _ncu_profiler_hook(step)
             sim.step()
             steps_since_last_print += 1
             percent_complete = 0.7 * ((step + 1) / num_steps * 100) + 20
@@ -3364,6 +3493,9 @@ def solve(
                     interval_compute_time += time.time() - interval_start
                     sim.macro(sim.f_0, sim.bc_mask, sim.rho, sim.u, streamId=0)                    
                     cd, cl, drag, cl_f, cl_r = print_lift_drag(sim, step, momentum_transfer, wheel_momentum, ulb, reference_area, drag_values, front_center, rear_center)                    
+                    if os.environ.get("XLB_PRINT_FORCES"):
+                        # Full-precision forces for bit-exact A/B comparison of solver changes.
+                        print(f"FORCES step={step} Cd={cd!r} Cl={cl!r} Drag={drag!r} Cl_f={cl_f!r} Cl_r={cl_r!r}")
                     wp.synchronize()
                     scm_results_available() 
                     interval_start = time.time()
@@ -3384,7 +3516,13 @@ def solve(
                     fd.write(f"Actual iterations: {step}\n")
                 print('Time limit reached')                
                 break
-                
+
+        if os.environ.get("XLB_EXIT_AFTER_LOOP"):
+            # Benchmark/profiling shortcut: skip every end-of-run export, average and results step.
+            wp.synchronize()
+            print(f"XLB_EXIT_AFTER_LOOP set: stopping after {step + 1} steps, skipping all end-of-run output.")
+            return
+
         if (jsonfile['settings']['fullData']==True):   
             sim.macro(sim.f_0, sim.bc_mask, sim.rho, sim.u, streamId=0)           
             filename = os.path.join(output_dir, f"{jsonfile['outputName']}_average")
