@@ -388,7 +388,8 @@ class SmagorinskyLESKBC(Collision):
                 Pi_xx * Pi_xx + Pi_yy * Pi_yy + Pi_zz * Pi_zz +
                 two * (Pi_xy * Pi_xy + Pi_xz * Pi_xz + Pi_yz * Pi_yz)
             )
-            Pi_neq_magnitude = wp.sqrt(Pi_neq_magnitude_sq + _epsilon)
+            Pi_neq_magnitude_sq = wp.max(Pi_neq_magnitude_sq, _epsilon)
+            Pi_neq_magnitude = wp.sqrt(Pi_neq_magnitude_sq)
             
             # Base relaxation time
             one = self.compute_dtype(1.0)
@@ -397,10 +398,11 @@ class SmagorinskyLESKBC(Collision):
             # Compute discriminant
             eighteen = self.compute_dtype(18.0)
             discriminant = tau_0 * tau_0 + eighteen * _cs2_delta2 * Pi_neq_magnitude / (rho + _epsilon)
+            discriminant = wp.max(discriminant, _epsilon)  # Ensure non-negative for sqrt
             
             # Effective relaxation time
             half = self.compute_dtype(0.5)
-            tau_eff = half * (tau_0 + wp.sqrt(discriminant + _epsilon))
+            tau_eff = half * (tau_0 + wp.sqrt(discriminant))
             
             # Clamp for stability
             tau_min = self.compute_dtype(0.5001)
@@ -474,7 +476,7 @@ class SmagorinskyLESKBC(Collision):
             # Compute required constants based on the input omega (omega is the inverse relaxation time)
             _beta = self.compute_dtype(0.5) * self.compute_dtype(omega_eff)
             # Inv Beta is 2 * tau which is the same as 1 / beta
-            _inv_beta = self.compute_dtype(1.0) / _beta
+            #_inv_beta = self.compute_dtype(1.0) / _beta
 
             # Perform collision
             delta_h = fneq - delta_s

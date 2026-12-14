@@ -458,6 +458,11 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
         for bc_name, bc_id in bc_to_id.items():
             if bc_name.startswith("HybridBC"):
                 hybrid_bc_ids.append(bc_id)
+        # Gather IDs of GroundWallModelBC boundary conditions
+        ground_wall_model_bc_ids = []
+        for bc_name, bc_id in bc_to_id.items():
+            if bc_name.startswith("GroundWallModelBC"):
+                ground_wall_model_bc_ids.append(bc_id)
 
         
         # Factory for apply_bc: generates compile-time specialized variants
@@ -493,6 +498,10 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                                 if _boundary_id == wp.static(self.boundary_conditions[i].id):
                                     f_result = wp.static(self.boundary_conditions[i].neon_functional)(
                                         index, timestep, _missing_mask, f_0, f_1, f_pre, f_post, _rho, _u, _relax, _norm_vec_pn, _norm_dist_pn, wp.bool(True))
+                            elif wp.static(self.boundary_conditions[i].id in ground_wall_model_bc_ids):
+                                if _boundary_id == wp.static(self.boundary_conditions[i].id):
+                                    f_result = wp.static(self.boundary_conditions[i].neon_functional)(
+                                        index, timestep, _missing_mask, f_0, f_1, f_pre, f_post, _rho, _u)
                             else:
                                 if _boundary_id == wp.static(self.boundary_conditions[i].id):
                                     f_result = wp.static(self.boundary_conditions[i].neon_functional)(
