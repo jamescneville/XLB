@@ -404,8 +404,8 @@ class SmagorinskyLESKBC(Collision):
             half = self.compute_dtype(0.5)
             tau_eff = half * (tau_0 + wp.sqrt(discriminant))
             
-            # Clamp for stability
-            tau_min = self.compute_dtype(0.5001)
+            # Clamp for stability. 0.50001 (was 0.5001): the old floor raised the viscosity to 5x or more of the real value at L0 (Apolo tested 0.50001).
+            tau_min = self.compute_dtype(0.50001)
             tau_eff = wp.max(tau_eff, tau_min)
             
             # Convert to omega
