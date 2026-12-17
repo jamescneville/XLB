@@ -3,6 +3,7 @@ import neon
 import warp as wp
 import numpy as np
 import os, sys, time, trimesh
+_SKIP_EXPORTS = os.environ.get("XLB_SKIP_EXPORTS", "0") == "1"
 import matplotlib.pyplot as plt
 import gc
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1864,6 +1865,9 @@ def setup_boundary_conditions_extrap(grid, level_data, body_vertices, wheel_vert
         return [bc_body, bc_outlet, bc_top, bc_bottom, bc_front, bc_back, bc_inlet] # Body must be last. Outlet must be second to last
 # Utility Functions
 # =================
+_FRICTION_STATE = {"last_step": 0}
+
+
 def print_lift_drag(sim, step, momentum_transfer, wheel_momentum, ulb, reference_area, drag_values, front_center=None,rear_center=None,):
     """
     Calculate and print lift and drag coefficients.
@@ -1879,6 +1883,28 @@ def print_lift_drag(sim, step, momentum_transfer, wheel_momentum, ulb, reference
     print(f"Momentum Force Time after wheels {time.time()-start:.4f} seconds") 
     drag = boundary_force[0] + wheel_force[0]
     lift = boundary_force[2] + wheel_force[2]
+    if os.environ.get("XLB_WM_FORCE_CAR", "0") == "1":
+        # The car wall-model force never passes through the momentum exchange, so add its reaction on the car.
+        # Accumulated per finest step on the device since the last call; average over the elapsed finest steps.
+        from xlb.operator.boundary_condition.bc_hybrid import read_reset_friction_force
+        fx, fy, fz, ncalls = read_reset_friction_force()
+        nlev = int(getattr(sim, "count_levels", 1))
+        n_fine = max(step - _FRICTION_STATE["last_step"], 1) * 2 ** (nlev - 1)
+        _FRICTION_STATE["last_step"] = step
+        f_drag, f_lift = fx / n_fine, fz / n_fine
+        drag += f_drag
+        lift += f_lift
+        print(f"Wall-model friction force: Fx={f_drag:.4e} Fz={f_lift:.4e} (lattice, per finest step); "
+              f"boundary updates per finest step={ncalls / n_fine:.0f}; Cd_friction={2.0 / (ulb**2 * reference_area) * f_drag:.4f}")
+    if os.environ.get("XLB_WM_GATE_STATS", "0") == "1":
+        from xlb.operator.boundary_condition.helper_functions_bc import read_reset_gate_stats
+        gs = read_reset_gate_stats()
+        print("Gate stats by wall-normal sector (theta=atan2(nz,-nx), 15 deg): n, sep_gate, coh_gate, frac(pg>0), pg_avg, f_angle, u_tau, slip_ratio")
+        for k in range(gs.shape[0]):
+            n = gs[k, 0]
+            if n >= 20:
+                m = gs[k] / n
+                print(f"  sector {k:2d}: n={int(n):6d} sep={m[1]:.3f} coh={m[2]:.3f} pg>0={m[3]:.2f} pg={m[4]:+.3f} ang={m[5]:+.3f} utau={m[6]:.4f} slip_ratio={m[7]:.3f}")
     scale = 2.0 / (ulb**2 * reference_area)
     cd = scale * drag
     cl = scale * lift
@@ -3062,7 +3088,8 @@ def solve(
                 sim.macro(sim.f_0, sim.bc_mask, sim.rho, sim.u, streamId=0)                
                 
                 filename = os.path.join(output_dir, f"{jsonfile['outputName']}_{step:04d}")                
-                h5exporter.to_slice_image(
+                if not _SKIP_EXPORTS:
+                  h5exporter.to_slice_image(
                     filename,
                     {"velocity": sim.u},
                     plane_point=(1, 0, 0),
@@ -3124,7 +3151,8 @@ def solve(
             if step % file_output_interval == 0 or step == num_steps - 1 or time_out:
                 sim.macro(sim.f_0, sim.bc_mask, sim.rho, sim.u, streamId=0)
                 filename = os.path.join(output_dir, f"{jsonfile['outputName']}_{step:04d}")
-                h5exporter.to_hdf5(filename, {"velocity": sim.u, "density": sim.rho, "bc_mask": sim.bc_mask}, compression="gzip", compression_opts=1, derived=["pressure", "Cp", "CpTotal", "CpTotalLoss"],)
+                if not _SKIP_EXPORTS:  # XLB_SKIP_EXPORTS=1: no instantaneous full-field files
+                    h5exporter.to_hdf5(filename, {"velocity": sim.u, "density": sim.rho, "bc_mask": sim.bc_mask}, compression="gzip", compression_opts=1, derived=["pressure", "Cp", "CpTotal", "CpTotalLoss"],)
                 wp.synchronize()
             if time_out:
                 break
@@ -3181,11 +3209,16 @@ def solve(
                 fd.write(f"Error Drag Coefficient (Cd): {((avg_cd-target_cd)/target_cd)*100:.2f}%\n")
                 fd.write(f"Error Lift Coefficient (Cl): {((avg_cl-target_cl)/target_cl)*100:.2f}%\n")
                 fd.write(f'Total Solution Time:     {(time.time()-solve_start)/60:.3f} min\n')
-        save_slices(output_dir, grid_shape_zip, shift, h5exporter, delta_x_coarse, voxel_size,jsonfile, partSize,bc_mask=sim.bc_mask) 
+        if not _SKIP_EXPORTS:
+            save_slices(output_dir, grid_shape_zip, shift, h5exporter, delta_x_coarse, voxel_size,jsonfile, partSize,bc_mask=sim.bc_mask) 
         
             
         filename = os.path.join(output_dir, f"{jsonfile['outputName']}_average")
         h5exporter.to_hdf5_time_average(filename, compression="gzip", compression_opts=0, keep_state=True)
+        if _SKIP_EXPORTS:
+            # XLB_SKIP_EXPORTS=1: keep drag_lift.csv, project.log and the time-averaged HDF5; skip slices, surface and iso exports
+            print("[XLB_SKIP_EXPORTS] wrote the time-averaged HDF5; skipping slices, surface field and iso-surface exports")
+            return
 
         surfaceField = jsonfile.get("settings", {}).get("surfaceField", "")
         if isinstance(surfaceField, str) and surfaceField.strip():    

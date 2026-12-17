@@ -16,6 +16,7 @@ All variants optionally support:
 """
 
 import inspect
+import os
 from jax import jit
 from functools import partial
 import warp as wp
@@ -34,6 +35,33 @@ from xlb.operator.boundary_condition.boundary_condition import (
     HelperFunctionsBC,
 )
 from xlb.operator.boundary_masker.mesh_voxelization_method import MeshVoxelizationMethod
+
+
+_FRICTION_ACC = None
+# The tally is spread over _FRICTION_NSLOT slots (picked by a hash of the voxel position) so that the atomics of the
+# ~1e6 wall voxels per step do not all queue on the same four addresses. Must be a power of two.
+_FRICTION_NSLOT = 4096
+
+
+def get_friction_accumulator():
+    """Shared float64 device array [slot * 4 + k], k = Fx, Fy, Fz, n_calls, of the car wall-force reaction (lattice units).
+
+    Each real (update_wall_state_) boundary update adds the force the car feels from the wall-model force,
+    -rho*g (the fluid gets +rho*g). The host sums the slots and divides by the number of finest steps elapsed to get
+    a per-step force comparable with the momentum-transfer force. Only filled when XLB_WM_FORCE_CAR=1."""
+    global _FRICTION_ACC
+    if _FRICTION_ACC is None:
+        _FRICTION_ACC = wp.zeros(_FRICTION_NSLOT * 4, dtype=wp.float64)
+    return _FRICTION_ACC
+
+
+def read_reset_friction_force():
+    """Return (Fx, Fy, Fz, n_calls) accumulated since the last call, then zero the accumulator."""
+    acc = get_friction_accumulator()
+    wp.synchronize()
+    v = acc.numpy().reshape(_FRICTION_NSLOT, 4).sum(axis=0)
+    acc.zero_()
+    return v
 
 
 class HybridBC(BoundaryCondition):
@@ -259,7 +287,26 @@ class HybridBC(BoundaryCondition):
         compute_dtype = self.precision_policy.compute_precision.wp_dtype
         store_dtype = self.precision_policy.store_precision.wp_dtype
         nu = compute_dtype(self.kinematic_viscosity)
-        
+        # Experiment switch (default off): force-based car wall model, XLB_WM_FORCE_CAR=1. The wall shear is applied as a force on
+        # the boundary voxel next to the modeled slip velocity. Only the "nonequilibrium_regularized" method supports it.
+        use_wall_force = bool(self.use_wall_model) and os.environ.get("XLB_WM_FORCE_CAR", "0") == "1"
+        if use_wall_force:
+            if self.bc_method == "nonequilibrium_regularized":
+                print(f"[HybridBC wall model] XLB_WM_FORCE_CAR=1: wall shear imposed as a force on the boundary voxel, plus the modeled slip velocity")
+            else:
+                print(f"[HybridBC wall model] XLB_WM_FORCE_CAR=1 ignored: bc_method {self.bc_method} does not support it")
+                use_wall_force = False
+        _g_vec = wp.vec(3, dtype=compute_dtype)
+        _fric_acc = get_friction_accumulator() if use_wall_force else None
+        _fric_slot_mask = _FRICTION_NSLOT - 1
+
+        @wp.func
+        def friction_slot(f_1: Any, index: Any):
+            # Spatial hash of the voxel position: neighbouring wall voxels (same warp) land on different slots
+            gidx = wp.neon_global_idx(f_1, index)
+            h = wp.neon_get_x(gidx) * 73856093 + wp.neon_get_y(gidx) * 19349663 + wp.neon_get_z(gidx) * 83492791
+            return 4 * (h & _fric_slot_mask)
+
         @wp.func
         def hybrid_bounceback_regularized(
             index: Any,
@@ -398,13 +445,20 @@ class HybridBC(BoundaryCondition):
 
             # Apply interpolated bounceback first to find missing populations at the boundary
             u_wall_physical = self.profile_functional(f_1, index, timestep)
+            g_force = _g_vec()
 
             if wp.static(self.use_wall_model):                
                 #u_wall_effective = u_wall_physical
                 relax = compute_dtype(wp.neon_read(_relax, index, 0))
-                u_wall_effective, relax_new = self.bc_helper.compute_wall_modeled_velocity(
-                    index, _missing_mask, f_1, f_pre, u_wall_physical, nu,_rho, _u, relax, _norm_vec, _norm_dist
-                )
+                if wp.static(use_wall_force):
+                    # slip velocity and wall-shear force from one wall-model evaluation
+                    u_wall_effective, relax_new, g_force = self.bc_helper.compute_wall_modeled_velocity_and_force(
+                        index, _missing_mask, f_1, f_pre, u_wall_physical, nu, _rho, _u, relax, _norm_vec, _norm_dist
+                    )
+                else:
+                    u_wall_effective, relax_new = self.bc_helper.compute_wall_modeled_velocity(
+                        index, _missing_mask, f_1, f_pre, u_wall_physical, nu,_rho, _u, relax, _norm_vec, _norm_dist
+                    )
                 if update_wall_state_:
                     wp.neon_write(_relax, index, 0, store_dtype(relax_new))
             else:
@@ -428,6 +482,15 @@ class HybridBC(BoundaryCondition):
             # Regularize the resulting populations
             feq = self.equilibrium.warp_functional(rho, u)
             f_post = self.bc_helper.regularize_fpop(f_post, feq)
+            if wp.static(use_wall_force):
+                f_post = self.bc_helper.apply_wall_force(f_post, rho, g_force)
+                if update_wall_state_:
+                    # reaction on the car, for the friction-drag bookkeeping
+                    slot = friction_slot(f_1, index)
+                    wp.atomic_add(_fric_acc, slot + 0, wp.float64(-rho * g_force[0]))
+                    wp.atomic_add(_fric_acc, slot + 1, wp.float64(-rho * g_force[1]))
+                    wp.atomic_add(_fric_acc, slot + 2, wp.float64(-rho * g_force[2]))
+                    wp.atomic_add(_fric_acc, slot + 3, wp.float64(1.0))
             return f_post
 
         if self.bc_method == "bounceback_regularized":

@@ -12,6 +12,7 @@ BC profiles into the ``f_1`` buffer during initialization.
 """
 
 import inspect
+import os
 from typing import Any, Callable
 
 import warp as wp
@@ -23,6 +24,31 @@ from xlb.operator.operator import Operator
 from xlb.operator.macroscopic import SecondMoment as MomentumFlux
 from xlb.operator.macroscopic import Macroscopic
 from xlb.operator.equilibrium import QuadraticEquilibrium
+
+
+
+_GATE_STATS = None
+_GATE_NBIN = 25
+_GATE_NVAL = 8
+
+
+def get_gate_stats():
+    """Debug accumulator (XLB_WM_GATE_STATS=1): per wall-normal sector, sums of the car wall-model gates.
+
+    Layout [bin*8 + k]: k = 0 count, 1 separation_gate, 2 coherence_gate, 3 (pg_avg > 0), 4 pg_avg, 5 f_angle,
+    6 u_tau, 7 final/ZPG slip velocity ratio. Bin = 15 degree sector of atan2(nz, -nx) (0..23), 24 = side walls."""
+    global _GATE_STATS
+    if _GATE_STATS is None:
+        _GATE_STATS = wp.zeros(_GATE_NBIN * _GATE_NVAL, dtype=wp.float64)
+    return _GATE_STATS
+
+
+def read_reset_gate_stats():
+    acc = get_gate_stats()
+    wp.synchronize()
+    v = acc.numpy().copy().reshape(_GATE_NBIN, _GATE_NVAL)
+    acc.zero_()
+    return v
 
 
 class HelperFunctionsBC(object):
@@ -66,6 +92,29 @@ class HelperFunctionsBC(object):
         _missing_mask_vec = wp.vec(_q, dtype=wp.uint8)  # TODO fix vec bool
         _nt = _d * (_d + 1) // 2
         _epsilon = compute_dtype(1e-6)
+        # Experiment switch: evaluate the modeled slip at WM_SLIP_HEIGHT * y_b instead of y_b (1.0 = unchanged).
+        # The u_tau solve at the sample point is not affected. See examples/ground_wm/WALL_MODEL_FORCE_OPTIONS.md, option A.
+        _wm_slip_height = compute_dtype(float(os.environ.get("XLB_WM_SLIP_HEIGHT", "1.0")))
+        # Experiment switch (force-based car wall model, XLB_WM_FORCE_CAR=1 in HybridBC): scale of the wall force, 1.0 = modeled stress.
+        _wm_force_scale = compute_dtype(float(os.environ.get("XLB_WM_FORCE_SCALE_CAR", os.environ.get("XLB_WM_FORCE_SCALE", "1.0"))))
+        # Strength of the separation (liftoff) gate, 1 = as designed, 0 = gate removed. Also scales the gate's
+        # effect in the force-based car wall model.
+        _wm_sep_gate = compute_dtype(float(os.environ.get("XLB_WM_SEP_GATE", "1.0")))
+        _wm_apg_c = compute_dtype(float(os.environ.get("XLB_WM_APG_C", "0.0")))
+        _wm_apg_mult = compute_dtype(float(os.environ.get("XLB_WM_APG_MULT", "0.0")))
+        _wm_apg_pg0 = compute_dtype(float(os.environ.get("XLB_WM_APG_PG0", "0.0")))  # threshold of the multiplier
+        # Compile-time switches, so that the production path carries none of the experiment arithmetic.
+        _wm_apg_c_on = float(_wm_apg_c) != 0.0
+        _wm_apg_mult_on = float(_wm_apg_mult) != 0.0
+        _wm_slip_height_on = float(_wm_slip_height) != 1.0
+        if float(_wm_apg_c) != 0.0:
+            print(f"[wall model] XLB_WM_APG_C = {float(_wm_apg_c)}: law of the wall in y+/A, A = 1 + C max(pg, 0)")
+        # Floor of the coherence gate (value applied when the sampled neighbour is not coherent); 0.01 = as designed.
+        _wm_coh_floor = compute_dtype(float(os.environ.get("XLB_WM_COH_FLOOR", "0.01")))
+        if float(_wm_sep_gate) != 1.0 or float(_wm_coh_floor) != 0.01:
+            print(f"[wall model] XLB_WM_SEP_GATE = {float(_wm_sep_gate)}, XLB_WM_COH_FLOOR = {float(_wm_coh_floor)}")
+        if float(_wm_slip_height) != 1.0:
+            print(f"[wall model] XLB_WM_SLIP_HEIGHT = {float(_wm_slip_height)}: slip evaluated at {float(_wm_slip_height)} x the wall distance")
         # Wall model constants
         _kappa = compute_dtype(0.41)  # von Karman constant
 
@@ -687,8 +736,18 @@ class HelperFunctionsBC(object):
                                      
             return u_neighbor, rho_up, rho_down, neighbor_dist, streamwise, streamwise_dist, coherent
             
-        @wp.func
-        def compute_wall_modeled_velocity(
+        _gate_stats_on = os.environ.get("XLB_WM_GATE_STATS", "0") == "1"
+        _gate_acc = get_gate_stats() if _gate_stats_on else None
+
+        def make_wall_modeled_velocity(with_force: bool):
+          """Return the car wall-model function. It returns (u_wall_eff, pg_avg, g): the modeled slip velocity, the
+          updated pressure-gradient average and, when with_force is True, the wall-shear force per unit mass g on the
+          boundary voxel (force-based car wall model, XLB_WM_FORCE_CAR=1; option B in
+          examples/ground_wm/WALL_MODEL_FORCE_OPTIONS.md). g is built from the same u_tau and gates as the slip, in the
+          same evaluation, so the neighbour sampling and the Reichardt solve run once. g is zero when with_force is False."""
+
+          @wp.func
+          def wall_modeled_velocity_impl(
             index: Any,
             _missing_mask: Any,
             f_1: Any,
@@ -700,10 +759,11 @@ class HelperFunctionsBC(object):
             _relax: Any,
             _norm_vec:Any,
             _norm_dist:Any,
-        ):
-            
+          ):
+
             zero = compute_dtype(0.0)
             one = compute_dtype(1.0)
+            g = _u_vec()
 
             # -----------------------------------------------------------------
             # SANDWICH DETECTION
@@ -717,7 +777,7 @@ class HelperFunctionsBC(object):
                 if _missing_mask[_symmetry_pairs[p, 0]] == wp.uint8(1) and _missing_mask[_symmetry_pairs[p, 1]] == wp.uint8(1):
                     is_sandwich = wp.bool(True)
             if is_sandwich:
-                return u_wall, _relax
+                return u_wall, _relax, g
 
             # -----------------------------------------------------------------
             # GEOMETRY: SURFACE NORMAL AND WALL DISTANCE
@@ -746,7 +806,7 @@ class HelperFunctionsBC(object):
             u_b_tangent_len = wp.length(u_b_tangent)
 
             if u_b_tangent_len < _epsilon:
-                return u_wall, _relax
+                return u_wall, _relax, g
 
             streamwiseb = u_b_tangent / u_b_tangent_len
 
@@ -781,9 +841,16 @@ class HelperFunctionsBC(object):
             u_f_fwd = wp.dot(u_f_rel, streamwiseb)
 
             if u_f_par_mag < _epsilon:
-                return u_wall, _relax
+                return u_wall, _relax, g
 
             K = u_f_par_mag * y_f / nu
+            # Adverse-pressure-gradient extension (experiment, XLB_WM_APG_C > 0): law of the wall in y+ / A with
+            # A = 1 + C * max(pg, 0), pg = (nu dp/ds / rho)^(1/3) / u_tau from the previous step's average (_relax).
+            # A > 1 lowers u+ at the sample point, so u_tau, the stress and the slip deficit grow under an APG.
+            apg_A = one
+            if wp.static(_wm_apg_c_on):
+                apg_A = one + _wm_apg_c * wp.max(_relax, zero)
+                K = K / apg_A
             K = wp.max(K, _epsilon)
 
             u_plus_F = solve_wall_function(K)
@@ -791,6 +858,10 @@ class HelperFunctionsBC(object):
             u_tau_zpg = wp.max(u_tau, _epsilon)
 
             y_plus_B = y_b * u_tau_zpg / nu
+            if wp.static(_wm_slip_height_on):
+                y_plus_B = _wm_slip_height * y_plus_B
+            if wp.static(_wm_apg_c_on):
+                y_plus_B = y_plus_B / apg_A
             u_plus_B = reichardt_profile(y_plus_B)
             U_wm_B_zpg = u_tau_zpg * u_plus_B
 
@@ -893,14 +964,14 @@ class HelperFunctionsBC(object):
                         one,
                     )
                     penalty_smooth = penalty * penalty * (compute_dtype(3.0) - compute_dtype(2.0) * penalty)
-                    separation_gate = one - penalty_smooth
+                    separation_gate = one - _wm_sep_gate * penalty_smooth
            
             # =================================================================
             # SECTION 6: COHERENCE CHECK
             # =================================================================
             coherence_gate = compute_dtype(1.0) 
             if coherent == zero:
-                coherence_gate = compute_dtype(0.01) 
+                coherence_gate = _wm_coh_floor
 
             # =================================================================
             # SECTION 7: FINAL VELOCITY ASSEMBLY
@@ -937,8 +1008,72 @@ class HelperFunctionsBC(object):
             # coherent,
             # )
 
+            if wp.static(_gate_stats_on):
+                f_ang_stat = wp.dot(u_f_rel / wp.max(u_f_mag, _epsilon), normal)
+                sec = wp.int32(24)
+                if wp.abs(normal[1]) < compute_dtype(0.5):
+                    th = wp.atan2(normal[2], -normal[0]) * compute_dtype(57.29577951308232)
+                    if th < compute_dtype(0.0):
+                        th = th + compute_dtype(360.0)
+                    sec = wp.min(wp.int32(th / compute_dtype(15.0)), wp.int32(23))
+                base = sec * 8
+                pgpos = zero
+                if pg_avg > zero:
+                    pgpos = one
+                wp.atomic_add(_gate_acc, base + 0, wp.float64(1.0))
+                wp.atomic_add(_gate_acc, base + 1, wp.float64(separation_gate))
+                wp.atomic_add(_gate_acc, base + 2, wp.float64(coherence_gate))
+                wp.atomic_add(_gate_acc, base + 3, wp.float64(pgpos))
+                wp.atomic_add(_gate_acc, base + 4, wp.float64(pg_avg))
+                wp.atomic_add(_gate_acc, base + 5, wp.float64(f_ang_stat))
+                wp.atomic_add(_gate_acc, base + 6, wp.float64(u_tau_zpg))
+                wp.atomic_add(_gate_acc, base + 7, wp.float64(U_wm_B_final / wp.max(U_wm_B_zpg, _epsilon)))
+            if wp.static(with_force):
+                # Wall shear as a force on the boundary voxel, from the u_tau and gates just computed. Stress per unit
+                # density, then force per voxel: the wall area per boundary voxel of a planar wall with normal n is
+                # 1 / (|nx| + |ny| + |nz|) voxel faces (1 for a wall aligned with the lattice).
+                tau = _wm_force_scale * u_tau_zpg * u_tau_zpg * separation_gate * coherence_gate
+                if wp.static(_wm_apg_mult_on):
+                    # Experiment (XLB_WM_APG_MULT = C > 0): stress multiplier 1 + C * max(pg, 0) under an adverse pressure gradient
+                    tau = tau * (one + _wm_apg_mult * wp.max(pg_avg - _wm_apg_pg0, zero))
+                tau = wp.min(tau, u_b_tangent_len)  # one step cannot reverse the first-cell velocity
+                n_sum = wp.max(wp.abs(normal[0]) + wp.abs(normal[1]) + wp.abs(normal[2]), one)
+                g = -(tau / n_sum) * streamwiseb
+            return u_wall_eff, pg_avg, g
+
+          return wall_modeled_velocity_impl
+
+        _wall_modeled_velocity_slip = make_wall_modeled_velocity(False)
+        compute_wall_modeled_velocity_and_force = make_wall_modeled_velocity(True)
+
+        @wp.func
+        def compute_wall_modeled_velocity(
+            index: Any,
+            _missing_mask: Any,
+            f_1: Any,
+            f_pre: Any,
+            u_wall: Any,
+            nu: Any,
+            _rho: Any,
+            _u: Any,
+            _relax: Any,
+            _norm_vec: Any,
+            _norm_dist: Any,
+        ):
+            """Car wall model, slip only (production): returns (u_wall_eff, pg_avg)."""
+            u_wall_eff, pg_avg, g = _wall_modeled_velocity_slip(
+                index, _missing_mask, f_1, f_pre, u_wall, nu, _rho, _u, _relax, _norm_vec, _norm_dist
+            )
             return u_wall_eff, pg_avg
-        
+
+        @wp.func
+        def apply_wall_force(f_post: Any, rho: Any, g: Any):
+            """Momentum source rho * g on all populations: df_i = w_i rho (c_i . g) / cs^2 (no mass added)."""
+            for l in range(_q):
+                cg = _c_float[0, l] * g[0] + _c_float[1, l] * g[1] + _c_float[2, l] * g[2]
+                f_post[l] = f_post[l] + _w[l] * rho * cg / _cs2
+            return f_post
+
         self.get_bc_thread_data = get_bc_thread_data
         self.get_bc_fsum = get_bc_fsum
         self.get_normal_vectors = get_normal_vectors
@@ -951,6 +1086,8 @@ class HelperFunctionsBC(object):
         self.neon_get_bc_thread_data = neon_get_bc_thread_data
         self.neon_index_to_warp = neon_index_to_warp
         self.compute_wall_modeled_velocity = compute_wall_modeled_velocity
+        self.compute_wall_modeled_velocity_and_force = compute_wall_modeled_velocity_and_force
+        self.apply_wall_force = apply_wall_force
         # Wall-function building blocks, also used by GroundWallModelBC.
         self.reichardt_profile = reichardt_profile
         self.solve_wall_function = solve_wall_function
