@@ -128,6 +128,16 @@ class Stream(Operator):
         # Set local constants TODO: This is a hack and should be fixed with warp update
         _c = self.velocity_set.c
         _f_vec = wp.vec(self.velocity_set.q, dtype=self.compute_dtype)
+        _symmetry_pairs = self.velocity_set.symmetry_pairs
+        _n_symmetry_pairs = self.velocity_set.n_symmetry_pairs
+        _center = self.velocity_set.center_index
+
+        @wp.func
+        def pull_one(f: Any, index: Any, direction: int):
+            # Read the population from the neighboring cell in the pull direction
+            ngh = wp.neon_ngh_idx(wp.int8(-_c[0, direction]), wp.int8(-_c[1, direction]), wp.int8(-_c[2, direction]))
+            unused_is_valid = wp.bool(False)
+            return self.compute_dtype(wp.neon_read_ngh(f, index, ngh, direction, self.store_dtype(0), unused_is_valid))
 
         # Construct the funcional to get streamed indices
         @wp.func
@@ -135,15 +145,15 @@ class Stream(Operator):
             f: Any,
             index: Any,
         ):
-            # Pull the distribution function
+            # Pull the distribution function: the center, then each opposite pair together. The pair count
+            # (13 for D3Q27) is within Warp's unroll limit, so every direction is a compile-time constant.
             _f = _f_vec()
-            for l in range(self.velocity_set.q):
-                # Get pull offset
-                ngh = wp.neon_ngh_idx(wp.int8(-_c[0, l]), wp.int8(-_c[1, l]), wp.int8(-_c[2, l]))
-                unused_is_valid = wp.bool(False)
-
-                # Read the distribution function from the neighboring cell in the pull direction
-                _f[l] = self.compute_dtype(wp.neon_read_ngh(f, index, ngh, l, self.store_dtype(0), unused_is_valid))
+            _f[_center] = pull_one(f, index, _center)
+            for pair in range(_n_symmetry_pairs):
+                i = _symmetry_pairs[pair, 0]
+                j = _symmetry_pairs[pair, 1]
+                _f[i] = pull_one(f, index, i)
+                _f[j] = pull_one(f, index, j)
             return _f
 
         return functional, None

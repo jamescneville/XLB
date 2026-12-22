@@ -2982,6 +2982,51 @@ def save_slices(output_dir, grid_shape_zip, shift, h5exporter, delta_x_coarse, v
 
     print(f"\nTime to save all images {time.time() - tic} seconds.")
 
+
+class MLUPSMeter:
+    """Solver throughput over the steps only.
+
+    sim.step() returns before the GPU has finished, so the clock is read only after wp.synchronize().
+    Output and diagnostic blocks are excluded with pause()/resume(), and the first step (warm-up) is not
+    counted. A new reading needs min_steps steps; a shorter window carries over and read() returns the
+    previous value.
+    """
+
+    def __init__(self, updates_per_step, min_steps=10):
+        self.updates_per_step = updates_per_step
+        self.min_steps = min_steps
+        self.mlups = 0.0  # 0.0 until the first reading
+        self.window_seconds = 0.0  # step time behind the current reading
+        self._steps = 0
+        self._seconds = 0.0
+        self._start = None
+
+    def count_step(self):
+        """Call right after every sim.step()."""
+        if self._start is None:
+            self.resume()
+        else:
+            self._steps += 1
+
+    def pause(self):
+        wp.synchronize()
+        self._seconds += time.time() - self._start
+
+    def resume(self):
+        wp.synchronize()
+        self._start = time.time()
+
+    def read(self):
+        """Call while paused."""
+        enough = self._steps >= self.min_steps or (self.mlups == 0.0 and self._steps > 0)
+        if enough and self._seconds > 0:
+            self.mlups = self.updates_per_step * self._steps / self._seconds / 1e6
+            self.window_seconds = self._seconds
+            self._steps = 0
+            self._seconds = 0.0
+        return self.mlups
+
+
 def solve(
         sim, 
         ulb,
@@ -3012,8 +3057,7 @@ def solve(
     print(f"\n*******\nSolver Started\n*******\n")
     start_time = time.time()
     solve_start = start_time
-    compute_time = 0.0
-    steps_since_last_print = 0
+    meter = MLUPSMeter(total_lattice_updates_per_step)
     time_out = False
     drag_values = []
     scm_progress(20)
@@ -3038,10 +3082,8 @@ def solve(
     if jsonfile['settings']['debug']:
         for step in range(num_steps):
             solution_time =(time.time()-solve_start)/60
-            step_start = time.time()
             sim.step()
-            compute_time += time.time() - step_start
-            steps_since_last_print += 1
+            meter.count_step()
             percent_complete = 0.7 * ((step + 1) / num_steps * 100) + 20
             #scm_progress(np.floor(percent_complete))
             if step % solution_print_interval == 0:
@@ -3059,6 +3101,7 @@ def solve(
 
             data_output_interval = avgPrint_interval if step < crossover_step else final_avgPrint_interval
             if step % data_output_interval == 0 or step == num_steps - 1 or time_out:
+                meter.pause()
                 sim.macro(sim.f_0, sim.bc_mask, sim.rho, sim.u, streamId=0)                
                 
                 filename = os.path.join(output_dir, f"{jsonfile['outputName']}_{step:04d}")                
@@ -3078,54 +3121,54 @@ def solve(
                 if step >= crossover_step:
                     h5exporter.accumulate_time_average({"velocity": sim.u, "density": sim.rho}, weight=1.0, derived=["pressure", "Cp", "CpTotal", "CpTotalLoss"])
                 wp.synchronize()
-                total_lattice_updates = total_lattice_updates_per_step * steps_since_last_print
-                MLUPS = total_lattice_updates / compute_time / 1e6 if compute_time > 0 else 0.0
+                MLUPS = meter.read()
                 current_flow_passes = step * ulb / grid_shape_x_coarsest
                 remaining_steps = num_steps - step - 1
                 time_remaining = 0.0 if MLUPS == 0 else (total_lattice_updates_per_step * remaining_steps) / (MLUPS * 1e6)
                 hours, rem = divmod(time_remaining, 3600)
                 minutes, seconds = divmod(rem, 60)
-                time_remaining_str = f"{int(hours):02d}h {int(minutes):02d}m {int(seconds):02d}s"
+                time_remaining_str = f"{int(hours):02d}h {int(minutes):02d}m {int(seconds):02d}s" if MLUPS > 0 else "--"
                 
                 print(f"Completed step {step}/{num_steps} ({percent_complete:.2f}% complete)")
                 print(f"  Flow Passes: {current_flow_passes:.2f}")
-                print(f"  Time elapsed: {elapsed:.1f}s, Compute time: {compute_time:.1f}s, ETA: {time_remaining_str}")
-                print(f"  MLUPS: {MLUPS:.1f}")                
-                compute_time = 0.0
-                steps_since_last_print = 0
-                scm_results_available() 
+                print(f"  Time elapsed: {elapsed:.1f}s, Compute time: {meter.window_seconds:.1f}s, ETA: {time_remaining_str}")
+                if MLUPS > 0:
+                    print(f"  MLUPS: {MLUPS:.1f}")
+                scm_results_available()
+                meter.resume()
 
             force_output_interval = forcePrint_interval if step < crossover_step else final_forcePrint_interval
             if step % force_output_interval == 0 or step == num_steps - 1 or time_out:
+                meter.pause()
                 sim.macro(sim.f_0, sim.bc_mask, sim.rho, sim.u, streamId=0)                
                 cd, cl, drag, cl_f, cl_r = print_lift_drag(sim, step, momentum_transfer, wheel_momentum, ulb, reference_area, drag_values, front_center, rear_center)
                 wp.synchronize()
-                total_lattice_updates = total_lattice_updates_per_step * steps_since_last_print
-                MLUPS = total_lattice_updates / compute_time / 1e6 if compute_time > 0 else 0.0
+                MLUPS = meter.read()
                 current_flow_passes = step * ulb / grid_shape_x_coarsest
                 remaining_steps = num_steps - step - 1
                 time_remaining = 0.0 if MLUPS == 0 else (total_lattice_updates_per_step * remaining_steps) / (MLUPS * 1e6)
                 hours, rem = divmod(time_remaining, 3600)
                 minutes, seconds = divmod(rem, 60)
-                time_remaining_str = f"{int(hours):02d}h {int(minutes):02d}m {int(seconds):02d}s"
+                time_remaining_str = f"{int(hours):02d}h {int(minutes):02d}m {int(seconds):02d}s" if MLUPS > 0 else "--"
                 
                 print(f"Completed step {step}/{num_steps} ({percent_complete:.2f}% complete)")
                 print(f"  Flow Passes: {current_flow_passes:.2f}")
-                print(f"  Time elapsed: {elapsed:.1f}s, Compute time: {compute_time:.1f}s, ETA: {time_remaining_str}")
-                print(f"  MLUPS: {MLUPS:.1f}")
+                print(f"  Time elapsed: {elapsed:.1f}s, Compute time: {meter.window_seconds:.1f}s, ETA: {time_remaining_str}")
+                if MLUPS > 0:
+                    print(f"  MLUPS: {MLUPS:.1f}")
                 print(f"  Cd={cd:.3f}, Cl={cl:.3f}, Drag Force (lattice units)={drag:.3f}")
                 print(f"  Cl_front={cl_f:.3f}, Cl_rear={cl_r:.3f}")
-                compute_time = 0.0
-                steps_since_last_print = 0
-                scm_results_available() 
+                scm_results_available()
+                meter.resume()
                 
                 
             file_output_interval = file_output_interval_pre_crossover if step < crossover_step else file_output_interval_post_crossover
             if step % file_output_interval == 0 or step == num_steps - 1 or time_out:
+                meter.pause()
                 sim.macro(sim.f_0, sim.bc_mask, sim.rho, sim.u, streamId=0)
                 filename = os.path.join(output_dir, f"{jsonfile['outputName']}_{step:04d}")
                 h5exporter.to_hdf5(filename, {"velocity": sim.u, "density": sim.rho, "bc_mask": sim.bc_mask}, compression="gzip", compression_opts=1, derived=["pressure", "Cp", "CpTotal", "CpTotalLoss"],)
-                wp.synchronize()
+                meter.resume()
             if time_out:
                 break
             
@@ -3327,17 +3370,9 @@ def solve(
         avgPrint_interval = max(1, int((num_steps-crossover_step) * (avgPrintFreq / 100.0)))    
         forcePrint_interval = max(1, int((num_steps-crossover_step) * (forcePrintFreq / 100.0)))   
               
-        # MLUPS without per-step syncs (sim.step() is an async Neon dispatch): time is
-        # accumulated over an interval and synced once per progress print. Force/average
-        # I/O blocks bank the compute time before them and restart the clock after, so
-        # output time is never charged against MLUPS.
-        steps_since_last_print = 0
-        interval_compute_time = 0.0
-        interval_start = time.time()
-        MLUPS = 0.0
         for step in range(num_steps):
             sim.step()
-            steps_since_last_print += 1
+            meter.count_step()
             percent_complete = 0.7 * ((step + 1) / num_steps * 100) + 20
             
             end_time = time.time()
@@ -3349,34 +3384,27 @@ def solve(
                 scm_progress(np.floor(percent_complete))
                 print(f"Percent Complete {percent_complete:.2f}") 
                 print(f"Step {step} completed out of {num_steps}") 
-                wp.synchronize()
-                interval_compute_time += time.time() - interval_start
-                if steps_since_last_print > 0 and interval_compute_time > 0:
-                    MLUPS = (total_lattice_updates_per_step * steps_since_last_print) / interval_compute_time / 1e6
+                meter.pause()
+                MLUPS = meter.read()
+                if MLUPS > 0:
                     print(f"  MLUPS: {MLUPS:.1f}")
-                steps_since_last_print = 0
-                interval_compute_time = 0.0
-                interval_start = time.time()
+                meter.resume()
 
             if (step >= crossover_step and (step % forcePrint_interval == 0 or step == num_steps - 1)) or time_out:
                     print(f"Force AccumulateStep {step} completed out of {num_steps}")
-                    wp.synchronize()
-                    interval_compute_time += time.time() - interval_start
+                    meter.pause()
                     sim.macro(sim.f_0, sim.bc_mask, sim.rho, sim.u, streamId=0)                    
                     cd, cl, drag, cl_f, cl_r = print_lift_drag(sim, step, momentum_transfer, wheel_momentum, ulb, reference_area, drag_values, front_center, rear_center)                    
-                    wp.synchronize()
                     scm_results_available() 
-                    interval_start = time.time()
+                    meter.resume()
 
             if (step >= crossover_step and (step % avgPrint_interval == 0 or step == num_steps - 1)) or time_out:
                     print(f"Time Accumulate Step {step} completed out of {num_steps}")
-                    wp.synchronize()
-                    interval_compute_time += time.time() - interval_start
+                    meter.pause()
                     sim.macro(sim.f_0, sim.bc_mask, sim.rho, sim.u, streamId=0)     
                     h5exporter.accumulate_time_average({"velocity": sim.u, "density": sim.rho}, weight=1.0, derived=["pressure", "Cp", "CpTotal", "CpTotalLoss"])
-                    wp.synchronize()
                     scm_results_available() 
-                    interval_start = time.time()
+                    meter.resume()
 
             if time_out:
                 with open(os.path.join(output_dir, "project.log"),'a') as fd:
