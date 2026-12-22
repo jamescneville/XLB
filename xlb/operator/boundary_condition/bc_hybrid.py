@@ -287,11 +287,18 @@ class HybridBC(BoundaryCondition):
             u_wall_physical = self.profile_functional(f_1, index, timestep)
 
             if wp.static(self.use_wall_model):                
+                # relax holds the pressure-gradient average (|pg_avg| <= 1.2) plus the wall eddy viscosity packed as
+                # 4 * round(nu_t * 1e5) (see below). Strip the packed part to recover pg_avg.
                 relax = compute_dtype(wp.neon_read(_relax, index, 0))
-                u_wall_effective, relax_new = self.bc_helper.compute_wall_modeled_velocity(
+                relax = relax - compute_dtype(4.0) * wp.floor((relax + compute_dtype(2.0)) / compute_dtype(4.0))
+                u_wall_effective, relax_new, nu_t = self.bc_helper.compute_wall_modeled_velocity(
                     index, _missing_mask, f_1, f_pre, u_wall_physical, nu,_rho, _u, relax, _norm_vec, _norm_dist
                 )
                 if update_wall_state_:
+                    # Hand nu_t to the collision through relax, packed next to pg_avg: relax = pg_avg + 4 * round(nu_t * 1e5).
+                    # The stepper unpacks it on this BC's voxels and raises their relaxation time to at least
+                    # 1/omega + 3 nu_t (lattice units of the voxel's level).
+                    relax_new = relax_new + compute_dtype(4.0) * wp.round(nu_t * compute_dtype(1.0e5))
                     wp.neon_write(_relax, index, 0, store_dtype(relax_new))
             else:
                 u_wall_effective = u_wall_physical
@@ -344,11 +351,18 @@ class HybridBC(BoundaryCondition):
             u_wall_physical = self.profile_functional(f_1, index, timestep)
 
             if wp.static(self.use_wall_model):                
+                # relax holds the pressure-gradient average (|pg_avg| <= 1.2) plus the wall eddy viscosity packed as
+                # 4 * round(nu_t * 1e5) (see below). Strip the packed part to recover pg_avg.
                 relax = compute_dtype(wp.neon_read(_relax, index, 0))
-                u_wall_effective, relax_new = self.bc_helper.compute_wall_modeled_velocity(
+                relax = relax - compute_dtype(4.0) * wp.floor((relax + compute_dtype(2.0)) / compute_dtype(4.0))
+                u_wall_effective, relax_new, nu_t = self.bc_helper.compute_wall_modeled_velocity(
                     index, _missing_mask, f_1, f_pre, u_wall_physical, nu,_rho, _u, relax, _norm_vec, _norm_dist
                 )
                 if update_wall_state_:
+                    # Hand nu_t to the collision through relax, packed next to pg_avg: relax = pg_avg + 4 * round(nu_t * 1e5).
+                    # The stepper unpacks it on this BC's voxels and raises their relaxation time to at least
+                    # 1/omega + 3 nu_t (lattice units of the voxel's level).
+                    relax_new = relax_new + compute_dtype(4.0) * wp.round(nu_t * compute_dtype(1.0e5))
                     wp.neon_write(_relax, index, 0, store_dtype(relax_new))
             else:
                 u_wall_effective = u_wall_physical
@@ -401,11 +415,18 @@ class HybridBC(BoundaryCondition):
 
             if wp.static(self.use_wall_model):                
                 #u_wall_effective = u_wall_physical
+                # relax holds the pressure-gradient average (|pg_avg| <= 1.2) plus the wall eddy viscosity packed as
+                # 4 * round(nu_t * 1e5) (see below). Strip the packed part to recover pg_avg.
                 relax = compute_dtype(wp.neon_read(_relax, index, 0))
-                u_wall_effective, relax_new = self.bc_helper.compute_wall_modeled_velocity(
+                relax = relax - compute_dtype(4.0) * wp.floor((relax + compute_dtype(2.0)) / compute_dtype(4.0))
+                u_wall_effective, relax_new, nu_t = self.bc_helper.compute_wall_modeled_velocity(
                     index, _missing_mask, f_1, f_pre, u_wall_physical, nu,_rho, _u, relax, _norm_vec, _norm_dist
                 )
                 if update_wall_state_:
+                    # Hand nu_t to the collision through relax, packed next to pg_avg: relax = pg_avg + 4 * round(nu_t * 1e5).
+                    # The stepper unpacks it on this BC's voxels and raises their relaxation time to at least
+                    # 1/omega + 3 nu_t (lattice units of the voxel's level).
+                    relax_new = relax_new + compute_dtype(4.0) * wp.round(nu_t * compute_dtype(1.0e5))
                     wp.neon_write(_relax, index, 0, store_dtype(relax_new))
             else:
                 u_wall_effective = u_wall_physical

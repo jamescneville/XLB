@@ -588,6 +588,21 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
         # Factory for neon_collide_pipeline: generates compile-time specialized variants.
         # Restriction uses raw-last semantics: only the final fine substep of
         # each adjacent-level interval writes to the coarser accumulator.
+        # Near-wall collision (car wall model). Wall-modelled voxels are 1 to 2 decades coarser than the viscous
+        # sublayer, so next to them the collision uses two wall-model inputs (see SmagorinskyLESKBC.functional_l2):
+        #  * Mixing length: within _MIXLEN_YCUT voxels of a wall-modelled surface the SGS length is at least
+        #    kappa * min(y, _MIXLEN_YMAX), y = wall distance in voxels (normal_distance, filled for interior fluid
+        #    voxels by xlb/helper/wall_distance.py; the wall voxel's own distance on the car). This is the hybrid
+        #    RANS/LES form l = min(kappa y, C Delta) with C = kappa: kappa * y is the log-layer mixing length.
+        #  * Wall eddy viscosity: on wall-modelled voxels the relaxation time is at least 1/omega + 3 nu_t, with
+        #    nu_t = kappa u_tau y_b unpacked from relax (packed there by HybridBC).
+        _MIXLEN_YMAX = 1.0  # mixing-length cap, voxels
+        _MIXLEN_YCUT = 8.0  # mixing length applies within this wall distance, voxels
+
+        def _car_wm_ids():
+            from xlb.operator.boundary_condition import HybridBC
+            return tuple(int(bc.id) for bc in self.boundary_conditions if isinstance(bc, HybridBC) and getattr(bc, "use_wall_model", False))
+
         def make_collide_pipeline(do_bc: bool, do_accumulation: bool, f0_is_pre_stream_source: bool = False):
             @wp.func
             def collide_pipeline_impl(
@@ -613,7 +628,25 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             ):
                 _rho, _u = self.macroscopic.neon_functional(_f_post_stream)
                 _feq = self.equilibrium.neon_functional(_rho, _u)
-                if wp.static(self._collision_requires_macro):
+                if wp.static(hasattr(self.collision, "functional_l2")):
+                    # Near-wall collision: mixing length and wall eddy viscosity (see _MIXLEN_YMAX above).
+                    cs2d2 = self.compute_dtype(wp.static(self.collision.cs2_delta2_value))
+                    taumin = self.compute_dtype(wp.static(self.collision.tau_min_value))
+                    y_w = self.compute_dtype(1.0e3)  # wall distance in voxels; far by default
+                    if _boundary_id == wp.uint8(0):
+                        y_w = self.compute_dtype(wp.neon_read(_norm_dist_pn, index, 0))
+                    for ci in range(wp.static(len(_car_wm_ids()))):
+                        if _boundary_id == wp.uint8(wp.static(_car_wm_ids()[ci])):
+                            y_w = self.compute_dtype(wp.neon_read(_norm_dist_pn, index, 0))
+                            # nu_t packed in relax as 4 * round(nu_t * 1e5) next to |pg_avg| <= 1.2
+                            rlx = self.compute_dtype(wp.neon_read(_relax_pn, index, 0))
+                            nu_w = wp.floor((rlx + self.compute_dtype(2.0)) / self.compute_dtype(4.0)) * self.compute_dtype(1.0e-5)
+                            taumin = wp.max(taumin, self.compute_dtype(1.0) / self.compute_dtype(omega) + self.compute_dtype(3.0) * nu_w)
+                    if y_w < self.compute_dtype(_MIXLEN_YCUT):
+                        l_w = self.compute_dtype(0.41) * wp.min(y_w, self.compute_dtype(_MIXLEN_YMAX))
+                        cs2d2 = wp.max(cs2d2, l_w * l_w)
+                    _f_post_collision = self.collision.functional_l2(_f_post_stream, _feq, _rho, _u, omega, cs2d2, taumin)
+                elif wp.static(self._collision_requires_macro):
                     _f_post_collision = self.collision.neon_functional(
                         _f_post_stream, _feq, _rho, _u, omega
                     )

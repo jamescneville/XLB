@@ -494,6 +494,61 @@ class SmagorinskyLESKBC(Collision):
             
             return fout
 
+        # Near-wall variant (D3Q27), used by the multires stepper for every fluid voxel. It is functional() with two
+        # per-voxel inputs instead of the operator's constants:
+        #   cs2d2:  squared SGS length (Cs * Delta)^2 in voxels. Near wall-modelled surfaces the stepper raises it to
+        #           the mixing length (kappa * min(y, 1 voxel))^2.
+        #   taumin: floor on the relaxation time. On wall-modelled voxels the stepper raises it to 1/omega + 3 nu_t so
+        #           the collision carries the wall model's eddy viscosity.
+        # With cs2d2 = cs2_delta2_value and taumin = tau_min_value it reproduces functional().
+        @wp.func
+        def compute_smagorinsky_omega_d3q27_l2(
+            omega: Any,
+            rho: Any,
+            pineq: Any,
+            cs2d2: Any,
+            taumin: Any,
+        ):
+            two = self.compute_dtype(2.0)
+            Pi_neq_magnitude_sq = (
+                pineq[0] * pineq[0] + pineq[3] * pineq[3] + pineq[5] * pineq[5] +
+                two * (pineq[1] * pineq[1] + pineq[2] * pineq[2] + pineq[4] * pineq[4])
+            )
+            Pi_neq_magnitude = wp.sqrt(wp.max(Pi_neq_magnitude_sq, _epsilon))
+            one = self.compute_dtype(1.0)
+            tau_0 = one / self.compute_dtype(omega)  # omega arrives as fp32 under FP64 compute
+            discriminant = tau_0 * tau_0 + self.compute_dtype(18.0) * cs2d2 * Pi_neq_magnitude / (rho + _epsilon)
+            discriminant = wp.max(discriminant, _epsilon)
+            tau_eff = self.compute_dtype(0.5) * (tau_0 + wp.sqrt(discriminant))
+            tau_eff = wp.max(tau_eff, taumin)
+            return one / tau_eff, tau_eff
+
+        @wp.func
+        def functional_l2(
+            f: Any,
+            feq: Any,
+            rho: Any,
+            u: Any,
+            omega: Any,
+            cs2d2: Any,
+            taumin: Any,
+        ):
+            fneq = f - feq
+            pineq = self.momentum_flux.warp_functional(fneq)
+            delta_s = decompose_shear_d3q27(pineq)
+            omega_eff, tau_eff = compute_smagorinsky_omega_d3q27_l2(omega, rho, pineq, cs2d2, taumin)
+            _beta = self.compute_dtype(0.5) * self.compute_dtype(omega_eff)
+            delta_h = fneq - delta_s
+            two = self.compute_dtype(2.0)
+            sp1, sp2, gmin, gmax = fused_entropic_products_and_gamma_bounds(f, feq, delta_s, delta_h, _beta, _epsilon)
+            gamma = (two * tau_eff) - (two - (two * tau_eff)) * sp1 / wp.max(sp2, _epsilon)
+            gamma = apply_gamma_bounds(gamma, gmin, gmax)
+            return f - _beta * (two * delta_s + gamma * delta_h)
+
+        self.functional_l2 = functional_l2
+        self.cs2_delta2_value = self.cs2_delta2  # default squared SGS length, voxels
+        self.tau_min_value = 0.50001  # default tau floor, as in compute_smagorinsky_omega_d3q27
+
             
 
         # Construct the warp kernel

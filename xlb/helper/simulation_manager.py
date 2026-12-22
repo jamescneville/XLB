@@ -188,6 +188,14 @@ class MultiresSimulationManager(MultiresIncompressibleNavierStokesStepper):
 
         self.prepare_coalescence_count(coalescence_factor=self.coalescence_factor, bc_mask=self.bc_mask)
 
+        # Wall distance (voxels) of the interior fluid cells near wall-modelled surfaces, for the near-wall mixing
+        # length in the collision (see the stepper). Static geometry, so computed once here.
+        from xlb.helper.wall_distance import compute_wall_distance
+        from xlb.operator.boundary_condition import HybridBC
+        car_wm_ids = [bc.id for bc in self.boundary_conditions if isinstance(bc, HybridBC) and getattr(bc, "use_wall_model", False)]
+        if car_wm_ids:
+            compute_wall_distance(self.grid, self.bc_mask, self.normal_distance, car_wm_ids, [], self.precision_policy.store_precision)
+
         self.iteration_idx = -1
         self.macro = MultiresMacroscopic(
             compute_backend=self.compute_backend,

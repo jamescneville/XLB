@@ -701,7 +701,13 @@ class HelperFunctionsBC(object):
             _norm_vec:Any,
             _norm_dist:Any,
         ):
-            
+            """Car wall model. Returns (u_wall_eff, pg_avg, nu_t).
+
+            u_wall_eff is the wall velocity handed to the bounce-back: the tangent of the law of the wall at the
+            boundary voxel B, extrapolated to the wall, so the bounce-back's linear wall-to-voxel profile carries the
+            law-of-the-wall gradient at B. pg_avg is the updated pressure-gradient average (stored in relax). nu_t is
+            the eddy viscosity kappa * u_tau * y_b the collision applies on B (see HybridBC and the stepper).
+            """
             zero = compute_dtype(0.0)
             one = compute_dtype(1.0)
 
@@ -717,7 +723,7 @@ class HelperFunctionsBC(object):
                 if _missing_mask[_symmetry_pairs[p, 0]] == wp.uint8(1) and _missing_mask[_symmetry_pairs[p, 1]] == wp.uint8(1):
                     is_sandwich = wp.bool(True)
             if is_sandwich:
-                return u_wall, _relax
+                return u_wall, _relax, zero
 
             # -----------------------------------------------------------------
             # GEOMETRY: SURFACE NORMAL AND WALL DISTANCE
@@ -746,7 +752,7 @@ class HelperFunctionsBC(object):
             u_b_tangent_len = wp.length(u_b_tangent)
 
             if u_b_tangent_len < _epsilon:
-                return u_wall, _relax
+                return u_wall, _relax, zero
 
             streamwiseb = u_b_tangent / u_b_tangent_len
 
@@ -781,7 +787,7 @@ class HelperFunctionsBC(object):
             u_f_fwd = wp.dot(u_f_rel, streamwiseb)
 
             if u_f_par_mag < _epsilon:
-                return u_wall, _relax
+                return u_wall, _relax, zero
 
             K = u_f_par_mag * y_f / nu
             K = wp.max(K, _epsilon)
@@ -792,7 +798,12 @@ class HelperFunctionsBC(object):
 
             y_plus_B = y_b * u_tau_zpg / nu
             u_plus_B = reichardt_profile(y_plus_B)
-            U_wm_B_zpg = u_tau_zpg * u_plus_B
+            # Tangent slip. A bounce-back wall at tau ~ 0.5 transmits a shear proportional to the velocity gradient
+            # between the wall and B. Imposing U(y_b) itself at the wall gives zero gradient, so the wall over-slips.
+            # Impose instead the law-of-the-wall tangent at B extrapolated to the wall, U(y_b) - y_b dU/dy:
+            # u_tau (u+ - y+ du+/dy+). The implied gradient at B is then the law-of-the-wall one, and the slip goes
+            # to zero when the wall is resolved (y+ in the viscous sublayer, where u+ = y+).
+            U_wm_B_zpg = u_tau_zpg * wp.max(u_plus_B - y_plus_B * reichardt_derivative(y_plus_B), zero)
 
             # =================================================================
             # SECTION 2: STREAMWISE PRESSURE GRADIENT
@@ -914,6 +925,12 @@ class HelperFunctionsBC(object):
 
             u_wall_eff = u_wall + U_wm_B_final * streamwise
 
+            # Wall-voxel eddy viscosity nu_t = kappa * u_tau * y_b, from the gated wall stress u_tau^2 (capped at B's
+            # tangential speed so a single step cannot reverse the first-cell velocity). With the tangent slip, the
+            # bounce-back carries the law-of-the-wall gradient; nu_t lets the collision on B carry the matching stress.
+            tau_wm = wp.min(u_tau_zpg * u_tau_zpg * separation_gate * coherence_gate, u_b_tangent_len)
+            nu_t = _kappa * wp.sqrt(tau_wm) * y_b
+
             # # =================================================================
             # # DEBUG OUTPUT
             # # =================================================================
@@ -937,7 +954,7 @@ class HelperFunctionsBC(object):
             # coherent,
             # )
 
-            return u_wall_eff, pg_avg
+            return u_wall_eff, pg_avg, nu_t
         
         self.get_bc_thread_data = get_bc_thread_data
         self.get_bc_fsum = get_bc_fsum
