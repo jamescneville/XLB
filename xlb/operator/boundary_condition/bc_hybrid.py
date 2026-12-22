@@ -422,6 +422,13 @@ class HybridBC(BoundaryCondition):
                 wp.static(self.needs_mesh_distance),
             )
 
+            if not update_wall_state_:
+                # Momentum transfer re-runs this BC with update_wall_state_ False and sums the wall links. Give it the
+                # populations from before regularization: they are what crossed the wall this step. Regularization keeps
+                # the voxel's rho and rho*u but spreads them over all 27 directions, so the wall links read after it
+                # misreport the exchange (Cd about 0.05 high on DrivAer with the wall model on, about 0 with it off).
+                return f_post
+
             # Compute density, velocity using all f_post-streaming values
             rho, u = self.macroscopic.warp_functional(f_post)
 
