@@ -968,6 +968,10 @@ class HelperFunctionsBC(object):
         self.neon_get_bc_thread_data = neon_get_bc_thread_data
         self.neon_index_to_warp = neon_index_to_warp
         self.compute_wall_modeled_velocity = compute_wall_modeled_velocity
+        # Wall-function building blocks, also used by GroundWallModelBC.
+        self.reichardt_profile = reichardt_profile
+        self.solve_wall_function = solve_wall_function
+        self.reichardt_derivative = reichardt_derivative
 
 
 class EncodeAuxiliaryData(Operator):

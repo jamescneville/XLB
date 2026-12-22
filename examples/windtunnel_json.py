@@ -25,6 +25,7 @@ from xlb.operator.boundary_condition import (
     DoNothingBC,
     ZouHeBC,
     HybridBC,
+    GroundWallModelBC,
 )
 from xlb.operator.boundary_masker import MeshVoxelizationMethod
 from xlb.utils.mesher import prepare_sparsity_pattern, make_cuboid_mesh, MultiresIO
@@ -1552,7 +1553,13 @@ def setup_boundary_conditions_DoNothing(grid, level_data, body_vertices, wheel_v
     if jsonfile['BCtypes']['ground'] == "moving":
         bc_bottom =HybridBC(bc_method="nonequilibrium_regularized", prescribed_value=(ulb, 0.0, 0.0), indices=bottom_indices)   
     elif jsonfile['BCtypes']['ground'] == "static":        
-        bc_bottom =HybridBC(bc_method="nonequilibrium_regularized", indices=bottom_indices)     
+        bc_bottom =HybridBC(bc_method="nonequilibrium_regularized", indices=bottom_indices)
+    elif jsonfile['BCtypes']['ground'] == "static_wall_model":
+        # Wall-modeled static floor: the floor can be meshed far coarser than the viscous sublayer.
+        bc_bottom = GroundWallModelBC(kinematic_viscosity=lbm_visc, indices=bottom_indices)
+    elif jsonfile['BCtypes']['ground'] == "moving_wall_model":
+        # Wall-modeled floor moving with the free stream (belt).
+        bc_bottom = GroundWallModelBC(kinematic_viscosity=lbm_visc, wall_velocity=(ulb, 0.0, 0.0), indices=bottom_indices)
     else:        
         bc_bottom = FullwayBounceBackBC(indices=bottom_indices)
 
@@ -1747,7 +1754,13 @@ def setup_boundary_conditions_extrap(grid, level_data, body_vertices, wheel_vert
     if jsonfile['BCtypes']['ground'] == "moving":
         bc_bottom =HybridBC(bc_method="nonequilibrium_regularized", prescribed_value=(ulb, 0.0, 0.0), indices=bottom_indices)   
     elif jsonfile['BCtypes']['ground'] == "static":        
-        bc_bottom =HybridBC(bc_method="nonequilibrium_regularized", indices=bottom_indices)     
+        bc_bottom =HybridBC(bc_method="nonequilibrium_regularized", indices=bottom_indices)
+    elif jsonfile['BCtypes']['ground'] == "static_wall_model":
+        # Wall-modeled static floor: the floor can be meshed far coarser than the viscous sublayer.
+        bc_bottom = GroundWallModelBC(kinematic_viscosity=lbm_visc, indices=bottom_indices)
+    elif jsonfile['BCtypes']['ground'] == "moving_wall_model":
+        # Wall-modeled floor moving with the free stream (belt).
+        bc_bottom = GroundWallModelBC(kinematic_viscosity=lbm_visc, wall_velocity=(ulb, 0.0, 0.0), indices=bottom_indices)
     else:        
         bc_bottom = FullwayBounceBackBC(indices=bottom_indices)
 

@@ -458,6 +458,11 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
         for bc_name, bc_id in bc_to_id.items():
             if bc_name.startswith("HybridBC"):
                 hybrid_bc_ids.append(bc_id)
+        # Gather IDs of GroundWallModelBC boundary conditions (wall-modelled tunnel floor)
+        ground_wall_model_bc_ids = []
+        for bc_name, bc_id in bc_to_id.items():
+            if bc_name.startswith("GroundWallModelBC"):
+                ground_wall_model_bc_ids.append(bc_id)
 
         
         # Factory for apply_bc: generates compile-time specialized variants
@@ -493,6 +498,11 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                                 if _boundary_id == wp.static(self.boundary_conditions[i].id):
                                     f_result = wp.static(self.boundary_conditions[i].neon_functional)(
                                         index, timestep, _missing_mask, f_0, f_1, f_pre, f_post, _rho, _u, _relax, _norm_vec_pn, _norm_dist_pn, wp.bool(True))
+                            elif wp.static(self.boundary_conditions[i].id in ground_wall_model_bc_ids):
+                                # GroundWallModelBC reads no mesh normal/distance; it writes its wall eddy viscosity to relax
+                                if _boundary_id == wp.static(self.boundary_conditions[i].id):
+                                    f_result = wp.static(self.boundary_conditions[i].neon_functional)(
+                                        index, timestep, _missing_mask, f_0, f_1, f_pre, f_post, _rho, _u, _relax)
                             else:
                                 if _boundary_id == wp.static(self.boundary_conditions[i].id):
                                     f_result = wp.static(self.boundary_conditions[i].neon_functional)(
@@ -588,7 +598,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
         # Factory for neon_collide_pipeline: generates compile-time specialized variants.
         # Restriction uses raw-last semantics: only the final fine substep of
         # each adjacent-level interval writes to the coarser accumulator.
-        # Near-wall collision (car wall model). Wall-modelled voxels are 1 to 2 decades coarser than the viscous
+        # Near-wall collision (car and ground wall models). Wall-modelled voxels are 1 to 2 decades coarser than the viscous
         # sublayer, so next to them the collision uses two wall-model inputs (see SmagorinskyLESKBC.functional_l2):
         #  * Mixing length: within _MIXLEN_YCUT voxels of a wall-modelled surface the SGS length is at least
         #    kappa * min(y, _MIXLEN_YMAX), y = wall distance in voxels (normal_distance, filled for interior fluid
@@ -602,6 +612,10 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
         def _car_wm_ids():
             from xlb.operator.boundary_condition import HybridBC
             return tuple(int(bc.id) for bc in self.boundary_conditions if isinstance(bc, HybridBC) and getattr(bc, "use_wall_model", False))
+
+        def _gnd_wm_ids():
+            from xlb.operator.boundary_condition import GroundWallModelBC
+            return tuple(int(bc.id) for bc in self.boundary_conditions if isinstance(bc, GroundWallModelBC))
 
         def make_collide_pipeline(do_bc: bool, do_accumulation: bool, f0_is_pre_stream_source: bool = False):
             @wp.func
@@ -642,6 +656,12 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                             rlx = self.compute_dtype(wp.neon_read(_relax_pn, index, 0))
                             nu_w = wp.floor((rlx + self.compute_dtype(2.0)) / self.compute_dtype(4.0)) * self.compute_dtype(1.0e-5)
                             taumin = wp.max(taumin, self.compute_dtype(1.0) / self.compute_dtype(omega) + self.compute_dtype(3.0) * nu_w)
+                    for gi in range(wp.static(len(_gnd_wm_ids()))):
+                        if _boundary_id == wp.uint8(wp.static(_gnd_wm_ids()[gi])):
+                            y_w = self.compute_dtype(0.5)  # floor voxel centre to the floor, voxels
+                            rlg = self.compute_dtype(wp.neon_read(_relax_pn, index, 0))
+                            nu_g = wp.floor((rlg + self.compute_dtype(2.0)) / self.compute_dtype(4.0)) * self.compute_dtype(1.0e-5)
+                            taumin = wp.max(taumin, self.compute_dtype(1.0) / self.compute_dtype(omega) + self.compute_dtype(3.0) * nu_g)
                     if y_w < self.compute_dtype(_MIXLEN_YCUT):
                         l_w = self.compute_dtype(0.41) * wp.min(y_w, self.compute_dtype(_MIXLEN_YMAX))
                         cs2d2 = wp.max(cs2d2, l_w * l_w)
