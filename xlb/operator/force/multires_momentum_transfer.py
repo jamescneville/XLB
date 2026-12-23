@@ -190,6 +190,7 @@ class MultiresMomentumTransfer(MomentumTransfer):
             _rho: Any,
             _u: Any,
             _relax: Any,
+            _nu_t: Any,
             _norm_vec: Any,
             _norm_dist: Any,
         ):
@@ -204,7 +205,7 @@ class MultiresMomentumTransfer(MomentumTransfer):
                         mask[l] = wp.neon_read(missing_mask, index, l)
 
                     f_post_collision, f_post_stream = self.fetcher_functional(
-                        index, f_0, f_1, mask, _rho, _u, _relax,
+                        index, f_0, f_1, mask, _rho, _u, _relax, _nu_t,
                         _norm_vec, _norm_dist, wp.bool(False)
                     )
 
@@ -236,7 +237,7 @@ class MultiresMomentumTransfer(MomentumTransfer):
         def container(
             f_0: Any, f_1: Any, bc_mask: Any, missing_mask: Any,
             keys: Any, count: Any, force_buf: Any, moment_buf: Any,
-            _rho: Any, _u: Any, _relax: Any, _norm_vec: Any, _norm_dist: Any,
+            _rho: Any, _u: Any, _relax: Any, _nu_t: Any, _norm_vec: Any, _norm_dist: Any,
         ):
             def container_launcher(loader: neon.Loader):
                 loader.set_mres_grid(bc_mask.get_grid(), 0)
@@ -247,6 +248,7 @@ class MultiresMomentumTransfer(MomentumTransfer):
                 _rho_pn = loader.get_mres_read_handle(_rho)
                 _u_pn = loader.get_mres_read_handle(_u)
                 _relax_pn = loader.get_mres_read_handle(_relax)
+                _nu_t_pn = loader.get_mres_read_handle(_nu_t)
                 _norm_vec_pn = loader.get_mres_read_handle(_norm_vec)
                 _norm_dist_pn = loader.get_mres_read_handle(_norm_dist)
 
@@ -255,7 +257,7 @@ class MultiresMomentumTransfer(MomentumTransfer):
                     functional(
                         index, f_0_pn, f_1_pn, bc_mask_pn, missing_mask_pn,
                         keys, wp.int32(count), force_buf, moment_buf,
-                        _rho_pn, _u_pn, _relax_pn, _norm_vec_pn, _norm_dist_pn,
+                        _rho_pn, _u_pn, _relax_pn, _nu_t_pn, _norm_vec_pn, _norm_dist_pn,
                     )
 
                 loader.declare_kernel(container_kernel)
@@ -312,13 +314,13 @@ class MultiresMomentumTransfer(MomentumTransfer):
         missing_mask,
         _rho=None,
         _u=None,
-        _relax=None,
+        _relax=None, _nu_t=None,
         _norm_vec_pn=None,
         _norm_dist_pn=None,
         stream=0,
     ):
-        if _rho is None or _u is None or _relax is None or _norm_vec_pn is None or _norm_dist_pn is None:
-            raise TypeError("rho, u, relax, normal_vector and normal_distance are required")
+        if _rho is None or _u is None or _relax is None or _nu_t is None or _norm_vec_pn is None or _norm_dist_pn is None:
+            raise TypeError("rho, u, relax, nu_t, normal_vector and normal_distance are required")
 
         self._build_l0_index(bc_mask, missing_mask, stream)
         n = self._l0_keys.size
@@ -331,7 +333,7 @@ class MultiresMomentumTransfer(MomentumTransfer):
             self._force_container = self.neon_container(
                 f_0, f_1, bc_mask, missing_mask,
                 self._l0_keys, n, self._force_buf, self._moment_buf,
-                _rho, _u, _relax, _norm_vec_pn, _norm_dist_pn,
+                _rho, _u, _relax, _nu_t, _norm_vec_pn, _norm_dist_pn,
             )
         self._force_container.run(stream)
 

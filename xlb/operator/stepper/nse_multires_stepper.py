@@ -480,7 +480,8 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 f_post: Any,
                 _rho: Any,
                 _u: Any,
-                _relax:Any, 
+                _relax:Any,
+                _nu_t: Any,
                 _norm_vec_pn: Any,
                 _norm_dist_pn: Any,
             ):
@@ -497,12 +498,12 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                             elif wp.static(self.boundary_conditions[i].id in hybrid_bc_ids):
                                 if _boundary_id == wp.static(self.boundary_conditions[i].id):
                                     f_result = wp.static(self.boundary_conditions[i].neon_functional)(
-                                        index, timestep, _missing_mask, f_0, f_1, f_pre, f_post, _rho, _u, _relax, _norm_vec_pn, _norm_dist_pn, wp.bool(True))
+                                        index, timestep, _missing_mask, f_0, f_1, f_pre, f_post, _rho, _u, _relax, _nu_t, _norm_vec_pn, _norm_dist_pn, wp.bool(True))
                             elif wp.static(self.boundary_conditions[i].id in ground_wall_model_bc_ids):
-                                # GroundWallModelBC reads no mesh normal/distance; it writes its wall eddy viscosity to relax
+                                # GroundWallModelBC reads no mesh normal/distance; it writes its wall eddy viscosity to nu_t
                                 if _boundary_id == wp.static(self.boundary_conditions[i].id):
                                     f_result = wp.static(self.boundary_conditions[i].neon_functional)(
-                                        index, timestep, _missing_mask, f_0, f_1, f_pre, f_post, _rho, _u, _relax)
+                                        index, timestep, _missing_mask, f_0, f_1, f_pre, f_post, _rho, _u, _nu_t)
                             else:
                                 if _boundary_id == wp.static(self.boundary_conditions[i].id):
                                     f_result = wp.static(self.boundary_conditions[i].neon_functional)(
@@ -605,7 +606,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
         #    voxels by xlb/helper/wall_distance.py; the wall voxel's own distance on the car). This is the hybrid
         #    RANS/LES form l = min(kappa y, C Delta) with C = kappa: kappa * y is the log-layer mixing length.
         #  * Wall eddy viscosity: on wall-modelled voxels the relaxation time is at least 1/omega + 3 nu_t, with
-        #    nu_t = kappa u_tau y_b unpacked from relax (packed there by HybridBC).
+        #    nu_t = kappa u_tau y_b read from the nu_t field (written by HybridBC).
         _MIXLEN_YMAX = 1.0  # mixing-length cap, voxels
         _MIXLEN_YCUT = 8.0  # mixing length applies within this wall distance, voxels
 
@@ -637,6 +638,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 _rho1_pn: Any,
                 _u1_pn: Any,
                 _relax_pn: Any,
+                _nu_t_pn: Any,
                 _norm_vec_pn: Any,
                 _norm_dist_pn: Any,
             ):
@@ -652,15 +654,12 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                     for ci in range(wp.static(len(_car_wm_ids()))):
                         if _boundary_id == wp.uint8(wp.static(_car_wm_ids()[ci])):
                             y_w = self.compute_dtype(wp.neon_read(_norm_dist_pn, index, 0))
-                            # nu_t packed in relax as 4 * round(nu_t * 1e5) next to |pg_avg| <= 1.2
-                            rlx = self.compute_dtype(wp.neon_read(_relax_pn, index, 0))
-                            nu_w = wp.floor((rlx + self.compute_dtype(2.0)) / self.compute_dtype(4.0)) * self.compute_dtype(1.0e-5)
+                            nu_w = self.compute_dtype(wp.neon_read(_nu_t_pn, index, 0))
                             taumin = wp.max(taumin, self.compute_dtype(1.0) / self.compute_dtype(omega) + self.compute_dtype(3.0) * nu_w)
                     for gi in range(wp.static(len(_gnd_wm_ids()))):
                         if _boundary_id == wp.uint8(wp.static(_gnd_wm_ids()[gi])):
                             y_w = self.compute_dtype(0.5)  # floor voxel centre to the floor, voxels
-                            rlg = self.compute_dtype(wp.neon_read(_relax_pn, index, 0))
-                            nu_g = wp.floor((rlg + self.compute_dtype(2.0)) / self.compute_dtype(4.0)) * self.compute_dtype(1.0e-5)
+                            nu_g = self.compute_dtype(wp.neon_read(_nu_t_pn, index, 0))
                             taumin = wp.max(taumin, self.compute_dtype(1.0) / self.compute_dtype(omega) + self.compute_dtype(3.0) * nu_g)
                     if y_w < self.compute_dtype(_MIXLEN_YCUT):
                         l_w = self.compute_dtype(0.41) * wp.min(y_w, self.compute_dtype(_MIXLEN_YMAX))
@@ -679,12 +678,12 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                     if wp.static(f0_is_pre_stream_source):
                         _f_post_collision = apply_bc_post_collision_fused(
                             index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, extrap_aux_pn, _f_post_stream, _f_post_collision,
-                            _rho0_pn, _u0_pn, _relax_pn, _norm_vec_pn, _norm_dist_pn
+                            _rho0_pn, _u0_pn, _relax_pn, _nu_t_pn, _norm_vec_pn, _norm_dist_pn
                         )
                     else:
                         _f_post_collision = apply_bc_post_collision_split(
                             index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, extrap_aux_pn, _f_post_stream, _f_post_collision,
-                            _rho0_pn, _u0_pn, _relax_pn, _norm_vec_pn, _norm_dist_pn
+                            _rho0_pn, _u0_pn, _relax_pn, _nu_t_pn, _norm_vec_pn, _norm_dist_pn
                         )
                     neon_apply_aux_recovery_bc(index, _boundary_id, _missing_mask, f_0_pn, f_1_pn)
 
@@ -874,7 +873,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             return ll
 
         @neon.Container.factory(name="collide_coarse")
-        def collide_coarse(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, extrap_aux_fd: Any, restriction_accumulator_fd: Any, omega: Any, timestep: int, accumulate_to_coarser: bool, _rho0: Any, _u0: Any,  _rho1: Any,  _u1: Any,  _relax: Any, normal_vector: Any,normal_distance: Any):
+        def collide_coarse(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, extrap_aux_fd: Any, restriction_accumulator_fd: Any, omega: Any, timestep: int, accumulate_to_coarser: bool, _rho0: Any, _u0: Any,  _rho1: Any,  _u1: Any,  _relax: Any, _nu_t: Any, normal_vector: Any,normal_distance: Any):
             num_levels = f_0_fd.get_grid().num_levels
             collision_pipeline = (
                 collide_bc_accum if accumulate_to_coarser else collide_bc_no_accum
@@ -910,6 +909,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 _rho1_pn = loader.get_mres_write_handle(_rho1)
                 _u1_pn = loader.get_mres_write_handle(_u1)
                 _relax_pn = loader.get_mres_write_handle(_relax)
+                _nu_t_pn = loader.get_mres_write_handle(_nu_t)
                 _norm_vec_pn = loader.get_mres_write_handle(normal_vector)
                 _norm_dist_pn = loader.get_mres_write_handle(normal_distance)
 
@@ -953,7 +953,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                             _u0_pn,
                             _rho1_pn,
                             _u1_pn,
-                            _relax_pn,
+                            _relax_pn, _nu_t_pn,
                             _norm_vec_pn,
                             _norm_dist_pn,
                         )
@@ -966,7 +966,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             return ll
 
         @neon.Container.factory(name="SFV_collide_coarse")
-        def SFV_collide_coarse(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, omega: Any, timestep: int, _rho0: Any, _u0: Any,  _rho1: Any,  _u1: Any,  _relax: Any, normal_vector: Any,normal_distance: Any):
+        def SFV_collide_coarse(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, omega: Any, timestep: int, _rho0: Any, _u0: Any,  _rho1: Any,  _u1: Any,  _relax: Any, _nu_t: Any, normal_vector: Any,normal_distance: Any):
             """Collision on SFV voxels only — no BCs, no multi-resolution accumulation."""
 
             def ll(loader: neon.Loader):
@@ -979,6 +979,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 _rho1_pn = loader.get_mres_write_handle(_rho1)
                 _u1_pn = loader.get_mres_write_handle(_u1)
                 _relax_pn = loader.get_mres_write_handle(_relax)
+                _nu_t_pn = loader.get_mres_write_handle(_nu_t)
                 _norm_vec_pn = loader.get_mres_write_handle(normal_vector)
                 _norm_dist_pn = loader.get_mres_write_handle(normal_distance)
 
@@ -1008,7 +1009,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                         _u0_pn,
                         _rho1_pn,
                         _u1_pn,
-                        _relax_pn,
+                        _relax_pn, _nu_t_pn,
                         _norm_vec_pn,
                         _norm_dist_pn,
                     )
@@ -1018,7 +1019,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             return ll
 
         @neon.Container.factory(name="CFV_collide_coarse")
-        def CFV_collide_coarse(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, extrap_aux_fd: Any, restriction_accumulator_fd: Any, omega: Any, timestep: int, accumulate_to_coarser: bool, _rho0: Any, _u0: Any,  _rho1: Any,  _u1: Any,  _relax: Any, normal_vector: Any,normal_distance: Any):
+        def CFV_collide_coarse(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, extrap_aux_fd: Any, restriction_accumulator_fd: Any, omega: Any, timestep: int, accumulate_to_coarser: bool, _rho0: Any, _u0: Any,  _rho1: Any,  _u1: Any,  _relax: Any, _nu_t: Any, normal_vector: Any,normal_distance: Any):
             """Collision on CFV voxels only — skips both solid and SFV."""
             num_levels = f_0_fd.get_grid().num_levels
             collision_pipeline = (
@@ -1055,6 +1056,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 _rho1_pn = loader.get_mres_write_handle(_rho1)
                 _u1_pn = loader.get_mres_write_handle(_u1)
                 _relax_pn = loader.get_mres_write_handle(_relax)
+                _nu_t_pn = loader.get_mres_write_handle(_nu_t)
                 _norm_vec_pn = loader.get_mres_write_handle(normal_vector)
                 _norm_dist_pn = loader.get_mres_write_handle(normal_distance)
 
@@ -1098,7 +1100,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                             _u0_pn,
                             _rho1_pn,
                             _u1_pn,
-                            _relax_pn,
+                            _relax_pn, _nu_t_pn,
                             _norm_vec_pn,
                             _norm_dist_pn,
                         )
@@ -1126,6 +1128,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             _rho1: Any,
             _u1: Any,
             _relax: Any,
+            _nu_t: Any,
             normal_vector: Any,
             normal_distance: Any,
         ):
@@ -1144,6 +1147,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 _rho1_pn = loader.get_mres_write_handle(_rho1)
                 _u1_pn = loader.get_mres_write_handle(_u1)
                 _relax_pn = loader.get_mres_write_handle(_relax)
+                _nu_t_pn = loader.get_mres_write_handle(_nu_t)
                 _norm_vec_pn = loader.get_mres_write_handle(normal_vector)
                 _norm_dist_pn = loader.get_mres_write_handle(normal_distance)
                 coalescence_factor_pn = loader.get_mres_read_handle(coalescence_factor)
@@ -1168,7 +1172,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
 
                     _f_post_stream = apply_bc_post_streaming(
                         index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, extrap_aux_pn, _f_post_collision, _f_post_stream,
-                        _rho0_pn, _u0_pn, _relax_pn,   _norm_vec_pn, _norm_dist_pn,
+                        _rho0_pn, _u0_pn, _relax_pn, _nu_t_pn,   _norm_vec_pn, _norm_dist_pn,
                     )
                     neon_apply_aux_recovery_bc(index, _boundary_id, _missing_mask, f_0_pn, f_1_pn)
 
@@ -1200,6 +1204,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             _rho1: Any,
             _u1: Any,
             _relax: Any,
+            _nu_t: Any,
             normal_vector: Any,
             normal_distance: Any,
         ):
@@ -1220,6 +1225,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 _rho1_pn = loader.get_mres_write_handle(_rho1)
                 _u1_pn = loader.get_mres_write_handle(_u1)
                 _relax_pn = loader.get_mres_write_handle(_relax)
+                _nu_t_pn = loader.get_mres_write_handle(_nu_t)
                 _norm_vec_pn = loader.get_mres_write_handle(normal_vector)
                 _norm_dist_pn = loader.get_mres_write_handle(normal_distance)
                 coalescence_factor_pn = loader.get_mres_read_handle(coalescence_factor)
@@ -1246,7 +1252,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
 
                     _f_post_stream = apply_bc_post_streaming(
                         index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, extrap_aux_pn, _f_post_collision, _f_post_stream,
-                        _rho0_pn, _u0_pn, _relax_pn,   _norm_vec_pn, _norm_dist_pn,
+                        _rho0_pn, _u0_pn, _relax_pn, _nu_t_pn,   _norm_vec_pn, _norm_dist_pn,
                     )
                     neon_apply_aux_recovery_bc(index, _boundary_id, _missing_mask, f_0_pn, f_1_pn)
 
@@ -1275,6 +1281,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             _rho1: Any,
             _u1: Any,
             _relax: Any,
+            _nu_t: Any,
             normal_vector: Any,
             normal_distance: Any,
         ):
@@ -1348,7 +1355,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             return ll_stream_coarse
 
         @neon.Container.factory(name="SFV_stream_coarse_step")
-        def SFV_stream_coarse_step(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, _rho0: Any, _u0: Any,  _rho1: Any,  _u1: Any,  _relax: Any, normal_vector: Any,normal_distance: Any):
+        def SFV_stream_coarse_step(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, _rho0: Any, _u0: Any,  _rho1: Any,  _u1: Any,  _relax: Any, _nu_t: Any, normal_vector: Any,normal_distance: Any):
             def ll_stream_coarse(loader: neon.Loader):
                 loader.set_mres_grid(bc_mask_fd.get_grid(), level)
 
@@ -1442,6 +1449,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             _rho1: Any,
             _u1: Any,
             _relax: Any,
+            _nu_t: Any,
             normal_vector: Any,
             normal_distance: Any,
         ):
@@ -1473,6 +1481,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 _rho1_pn = loader.get_mres_write_handle(_rho1)
                 _u1_pn = loader.get_mres_write_handle(_u1)
                 _relax_pn = loader.get_mres_write_handle(_relax)
+                _nu_t_pn = loader.get_mres_write_handle(_nu_t)
                 _norm_vec_pn = loader.get_mres_write_handle(normal_vector)
                 _norm_dist_pn = loader.get_mres_write_handle(normal_distance)
                 explosion_src_pn = f_1_pn if is_f1_the_explosion_src_field else f_0_pn
@@ -1499,7 +1508,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
 
                     _f_post_stream = apply_bc_post_streaming(
                         index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, extrap_aux_pn, _f_post_collision, _f_post_stream,
-                        _rho0_pn, _u0_pn, _relax_pn,  _norm_vec_pn, _norm_dist_pn,
+                        _rho0_pn, _u0_pn, _relax_pn, _nu_t_pn,  _norm_vec_pn, _norm_dist_pn,
                     )
 
                     collision_pipeline(
@@ -1519,7 +1528,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                         _u0_pn,
                         _rho1_pn,
                         _u1_pn,
-                        _relax_pn,
+                        _relax_pn, _nu_t_pn,
                         _norm_vec_pn,
                         _norm_dist_pn,
                     )
@@ -1684,6 +1693,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             _rho1: Any,
             _u1: Any,
             _relax: Any,
+            _nu_t: Any,
             normal_vector: Any,
             normal_distance: Any,
         ):
@@ -1716,6 +1726,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 _rho1_pn = loader.get_mres_write_handle(_rho1)
                 _u1_pn = loader.get_mres_write_handle(_u1)
                 _relax_pn = loader.get_mres_write_handle(_relax)
+                _nu_t_pn = loader.get_mres_write_handle(_nu_t)
                 _norm_vec_pn = loader.get_mres_write_handle(normal_vector)
                 _norm_dist_pn = loader.get_mres_write_handle(normal_distance)
                 explosion_src_pn = f_1_pn if is_f1_the_explosion_src_field else f_0_pn
@@ -1744,7 +1755,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
 
                     _f_post_stream = apply_bc_post_streaming(
                         index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, extrap_aux_pn, _f_post_collision, _f_post_stream,
-                        _rho0_pn, _u0_pn, _relax_pn,  _norm_vec_pn, _norm_dist_pn,
+                        _rho0_pn, _u0_pn, _relax_pn, _nu_t_pn,  _norm_vec_pn, _norm_dist_pn,
                     )
 
                     collision_pipeline(
@@ -1764,7 +1775,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                         _u0_pn,
                         _rho1_pn,
                         _u1_pn,
-                        _relax_pn,
+                        _relax_pn, _nu_t_pn,
                         _norm_vec_pn,
                         _norm_dist_pn,
                     )
@@ -1799,6 +1810,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 _rho1: Any,
                 _u1: Any,
                 _relax: Any,
+                _nu_t: Any,
                 normal_vector: Any,
                 normal_distance: Any,
             ):
@@ -1844,6 +1856,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                     _rho1_pn = loader.get_mres_write_handle(_rho1)
                     _u1_pn = loader.get_mres_write_handle(_u1)
                     _relax_pn = loader.get_mres_write_handle(_relax)
+                    _nu_t_pn = loader.get_mres_write_handle(_nu_t)
                     _norm_vec_pn = loader.get_mres_write_handle(normal_vector)
                     _norm_dist_pn = loader.get_mres_write_handle(normal_distance)
                     explosion_src_pn = f_1_pn if is_f1_the_explosion_src_field else f_0_pn
@@ -1917,7 +1930,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                                 _f_post_stream,
                                 _rho0_pn,
                                 _u0_pn,
-                                _relax_pn,
+                                _relax_pn, _nu_t_pn,
                                 _norm_vec_pn,
                                 _norm_dist_pn,
                             )
@@ -1927,7 +1940,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                             f_0_pn, f_1_pn, extrap_aux_pn, _f_post_stream, omega,
                             num_levels, level, restriction_accumulator_pn,
                             _rho0_pn, _u0_pn, _rho1_pn, _u1_pn,
-                            _relax_pn, _norm_vec_pn, _norm_dist_pn,
+                            _relax_pn, _nu_t_pn, _norm_vec_pn, _norm_dist_pn,
                         )
 
                     loader.declare_kernel(device)
@@ -1947,7 +1960,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
         )
 
         @neon.Container.factory(name="SFV_finest_fused_pull")
-        def SFV_finest_fused_pull(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, omega: Any, _rho0: Any, _u0: Any,  _rho1: Any,  _u1: Any,  _relax: Any, normal_vector: Any,normal_distance: Any):
+        def SFV_finest_fused_pull(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, omega: Any, _rho0: Any, _u0: Any,  _rho1: Any,  _u1: Any,  _relax: Any, _nu_t: Any, normal_vector: Any,normal_distance: Any):
             """Fused stream+collide on SFV voxels at the finest level — no BCs, no explosion."""
             if level != 0:
                 raise Exception("Only the finest level is supported for now")
@@ -1962,6 +1975,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 _rho1_pn = loader.get_mres_write_handle(_rho1)
                 _u1_pn = loader.get_mres_write_handle(_u1)
                 _relax_pn = loader.get_mres_write_handle(_relax)
+                _nu_t_pn = loader.get_mres_write_handle(_nu_t)
                 _norm_vec_pn = loader.get_mres_write_handle(normal_vector)
                 _norm_dist_pn = loader.get_mres_write_handle(normal_distance)
 
@@ -1991,7 +2005,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                         _u0_pn,
                         _rho1_pn,
                         _u1_pn,
-                        _relax_pn,
+                        _relax_pn, _nu_t_pn,
                         _norm_vec_pn,
                         _norm_dist_pn,
                     )

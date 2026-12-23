@@ -38,8 +38,8 @@ gates:
    implied gradient is the log-law one.
 3. Feed the slip velocity to a Tao et al. non-equilibrium bounce-back with Latt
    regularization, as a moving-wall velocity.
-4. Hand the wall eddy viscosity ``nu_t = kappa u_tau y_b`` to the collision through the relax
-   field (packed as ``4 * round(nu_t * 1e5)``, as HybridBC does).  The stepper raises the
+4. Hand the wall eddy viscosity ``nu_t = kappa u_tau y_b`` to the collision through the ``nu_t``
+   field, as HybridBC does.  The stepper raises the
    voxel's relaxation time to at least ``1/omega + 3 nu_t``, so the collision carries the stress
    the tangent slip implies.
 
@@ -346,11 +346,11 @@ class GroundWallModelBC(BoundaryCondition):
             f_post: Any,
             _rho: Any,
             _u: Any,
-            _relax: Any,
+            _nu_t: Any,
         ):
             u_wall_effective, nu_t = ground_wall_modeled_velocity(index, _rho, _u)
-            # Hand nu_t to the collision through relax (unpacked by the stepper on this BC's voxels)
-            wp.neon_write(_relax, index, 0, store_dtype(compute_dtype(4.0) * wp.round(nu_t * compute_dtype(1.0e5))))
+            # Hand nu_t to the collision (read by the stepper on this BC's voxels)
+            wp.neon_write(_nu_t, index, 0, store_dtype(nu_t))
 
             # Tao et al. (2018) non-equilibrium bounce-back on the halfway link, with the modeled slip as the wall velocity
             f_post = bc_helper.interpolated_nonequilibrium_bounceback(

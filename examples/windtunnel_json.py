@@ -1869,13 +1869,13 @@ def print_lift_drag(sim, step, momentum_transfer, wheel_momentum, ulb, reference
     Calculate and print lift and drag coefficients.
     """
     start = time.time()
-    boundary_force = momentum_transfer(sim.f_0, sim.f_1, sim.bc_mask, sim.missing_mask, sim.rho0, sim.u0, sim.relax, sim.normal_vector, sim.normal_distance)
+    boundary_force = momentum_transfer(sim.f_0, sim.f_1, sim.bc_mask, sim.missing_mask, sim.rho0, sim.u0, sim.relax, sim.nu_t, sim.normal_vector, sim.normal_distance)
     print(f"Momentum Force Time {time.time()-start:.4f} seconds") 
     wheel_force = [0.0, 0.0, 0.0]
     
     if wheel_momentum is not None:
         for i in range(len(wheel_momentum)):
-            wheel_force += wheel_momentum[i](sim.f_0, sim.f_1, sim.bc_mask, sim.missing_mask, sim.rho0, sim.u0, sim.relax, sim.normal_vector, sim.normal_distance)
+            wheel_force += wheel_momentum[i](sim.f_0, sim.f_1, sim.bc_mask, sim.missing_mask, sim.rho0, sim.u0, sim.relax, sim.nu_t, sim.normal_vector, sim.normal_distance)
     print(f"Momentum Force Time after wheels {time.time()-start:.4f} seconds") 
     drag = boundary_force[0] + wheel_force[0]
     lift = boundary_force[2] + wheel_force[2]

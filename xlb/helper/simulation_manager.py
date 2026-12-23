@@ -70,6 +70,7 @@ class MultiresSimulationManager(MultiresIncompressibleNavierStokesStepper):
         self.rho1 = grid.create_field(cardinality=1, dtype=self.precision_policy.store_precision)
         self.u1 = grid.create_field(cardinality=3, dtype=self.precision_policy.store_precision)
         self.relax = grid.create_field(cardinality=1, dtype=self.precision_policy.store_precision)
+        self.nu_t = grid.create_field(cardinality=1, dtype=self.precision_policy.store_precision)
         self.coalescence_factor = grid.create_field(cardinality=self.velocity_set.q, dtype=self.precision_policy.store_precision)
 
         # Dedicated integer restriction accumulator.  Fine-to-coarse population
@@ -168,6 +169,7 @@ class MultiresSimulationManager(MultiresIncompressibleNavierStokesStepper):
             self.u1.fill_run(level, 0.0, 0)
             self.rho1.fill_run(level, 1.0, 0)
             self.relax.fill_run(level, 0.0, 0)
+            self.nu_t.fill_run(level, 0.0, 0)
             self.coalescence_factor.fill_run(level, 0.0, 0)
             if self.needs_mres is not None:
                 self.needs_mres.fill_run(level, 0, 0)
@@ -280,8 +282,8 @@ class MultiresSimulationManager(MultiresIncompressibleNavierStokesStepper):
             return
 
         omega = self.omega_list[level]
-        fields = dict(f_0_fd=self.f_0, f_1_fd=self.f_1, bc_mask_fd=self.bc_mask, missing_mask_fd=self.missing_mask, _rho0=self.rho0, _u0=self.u0, _rho1=self.rho1, _u1=self.u1, _relax=self.relax,normal_vector = self.normal_vector, normal_distance = self.normal_distance)
-        fields_swapped = dict(f_0_fd=self.f_1, f_1_fd=self.f_0, bc_mask_fd=self.bc_mask, missing_mask_fd=self.missing_mask, _rho0=self.rho1, _u0=self.u1, _rho1=self.rho0, _u1=self.u0, _relax=self.relax,normal_vector = self.normal_vector, normal_distance = self.normal_distance)
+        fields = dict(f_0_fd=self.f_0, f_1_fd=self.f_1, bc_mask_fd=self.bc_mask, missing_mask_fd=self.missing_mask, _rho0=self.rho0, _u0=self.u0, _rho1=self.rho1, _u1=self.u1, _relax=self.relax, _nu_t=self.nu_t,normal_vector = self.normal_vector, normal_distance = self.normal_distance)
+        fields_swapped = dict(f_0_fd=self.f_1, f_1_fd=self.f_0, bc_mask_fd=self.bc_mask, missing_mask_fd=self.missing_mask, _rho0=self.rho1, _u0=self.u1, _rho1=self.rho0, _u1=self.u0, _relax=self.relax, _nu_t=self.nu_t,normal_vector = self.normal_vector, normal_distance = self.normal_distance)
 
         if level == 0 and config["finest_ops"] is not None:
             for op_name, swap, extra_template in config["finest_ops"]:
@@ -517,13 +519,13 @@ class MultiresSimulationManager(MultiresIncompressibleNavierStokesStepper):
         if self.mres_perf_opt == MresPerfOptimizationType.FUSION_AT_FINEST_SFV:
             wp.synchronize()
             self.neon_container["SFV_reset_bc_mask"](0, self.f_0, self.f_1, self.bc_mask, self.bc_mask,
-                    self.rho0, self.u0, self.rho1, self.u1,self.relax,self.normal_vector,self.normal_distance).run(0)
+                    self.rho0, self.u0, self.rho1, self.u1,self.relax, self.nu_t,self.normal_vector,self.normal_distance).run(0)
             wp.synchronize()
         elif self.mres_perf_opt == MresPerfOptimizationType.FUSION_AT_FINEST_SFV_ALL:
             wp.synchronize()
             for l in range(self.f_0.get_grid().num_levels):
                 self.neon_container["SFV_reset_bc_mask"](l, self.f_0, self.f_1, self.bc_mask, self.bc_mask,
-                    self.rho0, self.u0, self.rho1, self.u1,self.relax,self.normal_vector,self.normal_distance).run(0)
+                    self.rho0, self.u0, self.rho1, self.u1,self.relax, self.nu_t,self.normal_vector,self.normal_distance).run(0)
             wp.synchronize()
 
         if self.needs_mres is not None:
